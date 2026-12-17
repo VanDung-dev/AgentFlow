@@ -22,7 +22,7 @@ use super::{Evidence, RunIdentity, snapshot::Source};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-pub(super) struct Registry {
+pub(crate) struct Registry {
     db: Connection,
     _lock: File,
     directory: PathBuf,
@@ -94,11 +94,22 @@ impl Registry {
                 migration
                     .execute_batch(include_str!("resources.sql"))
                     .map_err(sql_error)?;
+                migration
+                    .execute_batch(include_str!("../orchestration/schema.sql"))
+                    .map_err(sql_error)?;
             }
-            1 => migration
-                .execute_batch(include_str!("resources.sql"))
+            1 => {
+                migration
+                    .execute_batch(include_str!("resources.sql"))
+                    .map_err(sql_error)?;
+                migration
+                    .execute_batch(include_str!("../orchestration/schema.sql"))
+                    .map_err(sql_error)?;
+            }
+            2 => migration
+                .execute_batch(include_str!("../orchestration/schema.sql"))
                 .map_err(sql_error)?,
-            2 => {}
+            3 => {}
             _ => {
                 return Err(registry_error(
                     "Unsupported or uninitialized execution registry schema.",
@@ -111,6 +122,16 @@ impl Registry {
             _lock: lock,
             directory,
         })
+    }
+
+    pub(crate) fn connection(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+
+    pub(crate) fn orchestration_lease(&self, id: Uuid) -> Result<File> {
+        let file = private_file(&self.directory.join(format!("session-{id}.lock")))?;
+        lock_file(&file, libc::LOCK_EX)?;
+        Ok(file)
     }
 
     pub fn register(
@@ -460,7 +481,7 @@ impl Registry {
         })
     }
 
-    pub fn plan(&self, run: &RunIdentity, role: &str, kind: &str) -> Result<Resource> {
+    pub(super) fn plan(&self, run: &RunIdentity, role: &str, kind: &str) -> Result<Resource> {
         let name = format!("af-{}-{role}", &run.run.replace('-', "")[..16]);
         let name = if kind == "image" {
             format!("{name}:local")
@@ -481,7 +502,12 @@ impl Registry {
         })
     }
 
-    pub fn capture(&self, run: &RunIdentity, resource: &mut Resource, id: String) -> Result<()> {
+    pub(super) fn capture(
+        &self,
+        run: &RunIdentity,
+        resource: &mut Resource,
+        id: String,
+    ) -> Result<()> {
         let updated = self.db.execute(
             "UPDATE resources SET docker_id=?3,state='created' WHERE run=?1 AND role=?2 AND state='planned'",
             params![run.run, resource.role, id],
@@ -495,7 +521,7 @@ impl Registry {
         Ok(())
     }
 
-    pub fn resources(&self, run: &RunIdentity) -> Result<Vec<Resource>> {
+    pub(super) fn resources(&self, run: &RunIdentity) -> Result<Vec<Resource>> {
         let mut query = self.db.prepare(
             "SELECT role,kind,name,docker_id FROM resources WHERE run=?1 AND state!='removed'
              ORDER BY CASE role WHEN 'test' THEN 0 WHEN 'build' THEN 1 WHEN 'image' THEN 2 ELSE 3 END",
@@ -514,7 +540,7 @@ impl Registry {
             .map_err(sql_error)
     }
 
-    pub fn live_container_candidates(&self, engine: &str) -> Result<Vec<(Uuid, Resource)>> {
+    pub(super) fn live_container_candidates(&self, engine: &str) -> Result<Vec<(Uuid, Resource)>> {
         let mut query = self.db.prepare(
             "SELECT r.run,r.role,r.kind,r.name,r.docker_id FROM resources r JOIN runs e ON e.id=r.run
              WHERE e.engine=?1 AND r.kind='container' AND r.state!='removed'",
@@ -561,7 +587,7 @@ impl Registry {
         Ok(())
     }
 
-    pub fn cleanup(
+    pub(super) fn cleanup(
         &mut self,
         run: &RunIdentity,
         resource: &Resource,
@@ -709,7 +735,7 @@ fn json_error(_: serde_json::Error) -> Error {
     registry_error("Could not encode or decode resource telemetry.")
 }
 
-pub(super) fn state_path(path: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn state_path(path: Option<&Path>) -> Result<PathBuf> {
     let path = match path {
         Some(path) => path.to_owned(),
         None => std::env::var_os("HOME")

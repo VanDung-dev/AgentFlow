@@ -19,6 +19,34 @@ pub struct Config {
     pub execution: ExecutionPolicy,
     pub resources: ResourcePolicy,
     pub storage: StoragePolicy,
+    pub agents: AgentPolicy,
+    pub providers: ProviderPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentPolicy {
+    pub max_workers: u32,
+    pub max_attempts: u32,
+    pub timeout_seconds: u64,
+    pub process_cpu_seconds: u64,
+}
+
+impl Default for AgentPolicy {
+    fn default() -> Self {
+        Self {
+            max_workers: 2,
+            max_attempts: 2,
+            timeout_seconds: 900,
+            process_cpu_seconds: 60,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderPolicy {
+    pub codex_auth_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -264,6 +292,21 @@ impl Config {
         }
         config.execution.validate()?;
         config.validate_resources()?;
+        if !(1..=16).contains(&config.agents.max_workers)
+            || !(1..=5).contains(&config.agents.max_attempts)
+            || !(1..=7200).contains(&config.agents.timeout_seconds)
+            || !(1..=600).contains(&config.agents.process_cpu_seconds)
+            || config
+                .providers
+                .codex_auth_file
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "Invalid agent limits or nonabsolute Codex credential path.",
+            ));
+        }
         Ok(config)
     }
 

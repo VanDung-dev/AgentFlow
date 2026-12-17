@@ -1,0 +1,396 @@
+use std::{collections::BTreeMap, path::Path};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    config::Config,
+    error::{Error, ErrorCode, Result},
+    execution::registry::Registry,
+};
+
+use super::plan::{Plan, Task};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Created,
+    Queued,
+    Running,
+    Applying,
+    Waiting,
+    Building,
+    Testing,
+    Passed,
+    Failed,
+    Cancelled,
+    Crashed,
+    Recovering,
+    Blocked,
+}
+
+impl State {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Applying => "applying",
+            Self::Waiting => "waiting",
+            Self::Building => "building",
+            Self::Testing => "testing",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Crashed => "crashed",
+            Self::Recovering => "recovering",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    fn permits(self, next: Self) -> bool {
+        use State::*;
+        matches!(
+            (self, next),
+            (Created, Queued | Cancelled | Blocked)
+                | (Queued, Running | Cancelled | Blocked | Failed)
+                | (Running, Applying | Failed | Crashed | Cancelled)
+                | (Applying, Waiting | Failed | Crashed | Cancelled)
+                | (Waiting, Building | Failed | Cancelled)
+                | (Building, Testing | Failed | Crashed | Waiting | Cancelled)
+                | (Testing, Passed | Failed | Crashed | Waiting | Cancelled)
+                | (Crashed, Recovering | Failed | Cancelled)
+                | (Recovering, Queued | Waiting | Failed | Cancelled)
+        )
+    }
+
+    pub fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Passed | Self::Failed | Self::Cancelled | Self::Blocked
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TaskStatus {
+    pub id: String,
+    pub worker: String,
+    pub state: State,
+    pub attempts: u32,
+    pub validation_attempts: u32,
+    pub priority: u8,
+    pub cancel_requested: bool,
+    pub source_commit: Option<String>,
+    pub result_commit: Option<String>,
+    pub provider_thread: Option<String>,
+    pub validation_run: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionStatus {
+    pub schema_version: u32,
+    pub session_id: Uuid,
+    pub tasks: Vec<TaskStatus>,
+}
+
+impl SessionStatus {
+    pub fn exit_code(&self) -> u8 {
+        if self.tasks.iter().all(|task| task.state == State::Passed) {
+            0
+        } else if self.tasks.iter().any(|task| task.state == State::Cancelled) {
+            130
+        } else if self
+            .tasks
+            .iter()
+            .any(|task| matches!(task.state, State::Failed | State::Blocked))
+        {
+            1
+        } else {
+            75
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Update<'a> {
+    pub source: Option<&'a str>,
+    pub revision: Option<&'a str>,
+    pub thread: Option<&'a str>,
+    pub validation_run: Option<&'a str>,
+    pub detail: Option<&'a str>,
+}
+
+pub(super) struct Store {
+    registry: Registry,
+    session: Uuid,
+}
+
+const TASK_COLUMNS: &str = "id,worker,state,attempts,priority,cancel_requested,source_commit,result_commit,provider_thread,validation_run,detail,validation_attempts";
+
+impl Store {
+    pub fn new(registry: Registry, session: Uuid) -> Self {
+        Self { registry, session }
+    }
+
+    pub fn open(config: &Config, session: Uuid) -> Result<Self> {
+        Ok(Self::new(
+            Registry::open(config.execution.state_dir.as_deref(), false)?,
+            session,
+        ))
+    }
+
+    fn db(&mut self) -> &mut Connection {
+        self.registry.connection()
+    }
+
+    pub fn initialize(&mut self, manifest: &Path, plan: &Plan, digest: &str) -> Result<()> {
+        let manifest = manifest
+            .to_str()
+            .ok_or_else(|| registry("Invalid orchestration manifest path."))?;
+        let session = self.session.to_string();
+        let tx = self
+            .db()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES (?1,?2,?3,'codex')",
+            params![session, manifest, digest]).map_err(sql)?;
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1 AND manifest=?2 AND plan_digest=?3 AND provider='codex')",
+            params![session, manifest, digest], |row| row.get(0),
+        ).map_err(sql)?;
+        if !known {
+            return Err(Error::new(
+                ErrorCode::InvalidPlan,
+                "A different plan is already registered for this worktree session.",
+            ));
+        }
+        for task in &plan.tasks {
+            tx.execute(
+                "INSERT OR IGNORE INTO orchestration_tasks(session,id,worker,state,priority) VALUES (?1,?2,?3,'created',?4)",
+                params![session, task.id, task.worker, task.priority],
+            ).map_err(sql)?;
+        }
+        tx.commit().map_err(sql)?;
+        Ok(())
+    }
+
+    pub fn tasks(&mut self) -> Result<BTreeMap<String, TaskStatus>> {
+        Ok(self
+            .report()?
+            .tasks
+            .into_iter()
+            .map(|task| (task.id.clone(), task))
+            .collect())
+    }
+
+    pub fn report(&mut self) -> Result<SessionStatus> {
+        let session = self.session;
+        let exists: bool = self
+            .db()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1)",
+                [session.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !exists {
+            return Err(registry("The orchestration session is not registered."));
+        }
+        let mut statement = self.db().prepare(&format!("SELECT {TASK_COLUMNS} FROM orchestration_tasks WHERE session=?1 ORDER BY priority DESC,id")).map_err(sql)?;
+        let tasks = statement
+            .query_map([session.to_string()], task_row)
+            .map_err(sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql)?;
+        Ok(SessionStatus {
+            schema_version: 1,
+            session_id: session,
+            tasks,
+        })
+    }
+
+    pub fn load(&mut self, task: &str) -> Result<TaskStatus> {
+        let session = self.session.to_string();
+        current(self.db(), &session, task)
+    }
+
+    pub fn transition(&mut self, task: &str, next: State, update: Update<'_>) -> Result<()> {
+        let session = self.session.to_string();
+        let tx = self
+            .db()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let before = current(&tx, &session, task)?;
+        change(&tx, &session, task, before.state, next, &update)?;
+        tx.commit().map_err(sql)?;
+        Ok(())
+    }
+
+    pub fn claim(&mut self, task: &Task, config: &Config, source: &str) -> Result<bool> {
+        let session = self.session.to_string();
+        let tx = self
+            .db()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let before = current(&tx, &session, &task.id)?;
+        if before.state != State::Queued || before.cancel_requested {
+            return Ok(false);
+        }
+        if before.attempts >= config.agents.max_attempts {
+            change(
+                &tx,
+                &session,
+                &task.id,
+                before.state,
+                State::Failed,
+                &Update {
+                    detail: Some("Provider attempt limit exhausted."),
+                    ..Update::default()
+                },
+            )?;
+            tx.commit().map_err(sql)?;
+            return Ok(false);
+        }
+        let (active, limit): (u32, u32) = tx.query_row(
+            "SELECT count(*),coalesce(min(agent_limit),?1) FROM orchestration_tasks WHERE state IN ('running','applying')",
+            [config.agents.max_workers], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(sql)?;
+        if active >= limit.min(config.agents.max_workers) {
+            return Ok(false);
+        }
+        change(
+            &tx,
+            &session,
+            &task.id,
+            before.state,
+            State::Running,
+            &Update {
+                source: Some(source),
+                ..Update::default()
+            },
+        )?;
+        tx.execute("UPDATE orchestration_tasks SET attempts=attempts+1,agent_limit=?3 WHERE session=?1 AND id=?2",
+            params![session, task.id, config.agents.max_workers]).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(true)
+    }
+
+    pub fn request_cancel(&mut self, task: Option<&str>) -> Result<usize> {
+        let session = self.session.to_string();
+        // Resolve an explicitly selected task before recording its cancellation request.
+        if let Some(task) = task {
+            current(self.db(), &session, task)?;
+        } else {
+            self.report()?;
+        }
+        self.db().execute(
+            "UPDATE orchestration_tasks SET cancel_requested=1 WHERE session=?1 AND (?2 IS NULL OR id=?2)
+             AND state NOT IN ('passed','failed','cancelled','blocked')",
+            params![session, task],
+        ).map_err(sql)
+    }
+
+    pub fn cancellation(&mut self, task: &str) -> Result<bool> {
+        let session = self.session.to_string();
+        self.db()
+            .query_row(
+                "SELECT cancel_requested FROM orchestration_tasks WHERE session=?1 AND id=?2",
+                params![session, task],
+                |row| row.get(0),
+            )
+            .map_err(sql)
+    }
+
+    pub fn defer(&mut self, task: &str, reason: &str, validation_run: Option<&str>) -> Result<()> {
+        let session = self.session.to_string();
+        self.db().execute("UPDATE orchestration_tasks SET detail=?3,validation_run=coalesce(?4,validation_run)
+            WHERE session=?1 AND id=?2 AND state IN ('queued','waiting')",
+            params![session, task, reason, validation_run]).map_err(sql)?;
+        Ok(())
+    }
+}
+
+fn current(db: &Connection, session: &str, task: &str) -> Result<TaskStatus> {
+    db.query_row(
+        &format!("SELECT {TASK_COLUMNS} FROM orchestration_tasks WHERE session=?1 AND id=?2"),
+        params![session, task],
+        task_row,
+    )
+    .optional()
+    .map_err(sql)?
+    .ok_or_else(|| registry("The requested task was not registered."))
+}
+
+fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskStatus> {
+    let state: String = row.get(2)?;
+    let state = serde_json::from_str(&format!("\"{state}\"")).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(TaskStatus {
+        id: row.get(0)?,
+        worker: row.get(1)?,
+        state,
+        attempts: row.get(3)?,
+        validation_attempts: row.get(11)?,
+        priority: row.get(4)?,
+        cancel_requested: row.get(5)?,
+        source_commit: row.get(6)?,
+        result_commit: row.get(7)?,
+        provider_thread: row.get(8)?,
+        validation_run: row.get(9)?,
+        detail: row.get(10)?,
+    })
+}
+
+fn change(
+    db: &Connection,
+    session: &str,
+    task: &str,
+    previous: State,
+    next: State,
+    detail: &Update<'_>,
+) -> Result<()> {
+    if !previous.permits(next) {
+        return Err(Error::new(
+            ErrorCode::InvalidTransition,
+            "Task state transition is not allowed.",
+        ));
+    }
+    db.execute(
+        "UPDATE orchestration_tasks SET state=?3,source_commit=coalesce(?4,source_commit),
+         result_commit=coalesce(?5,result_commit),provider_thread=coalesce(?6,provider_thread),
+         validation_run=coalesce(?7,validation_run),detail=?8,updated_at=unixepoch(),
+         validation_attempts=validation_attempts+CASE WHEN ?3='building' THEN 1 ELSE 0 END WHERE session=?1 AND id=?2",
+        params![session, task, next.key(), detail.source, detail.revision, detail.thread, detail.validation_run, detail.detail],
+    ).map_err(sql)?;
+    db.execute(
+        "INSERT INTO orchestration_events(session,task,old_state,new_state) VALUES (?1,?2,?3,?4)",
+        params![session, task, previous.key(), next.key()],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+fn registry(message: &'static str) -> Error {
+    Error::new(ErrorCode::Registry, message)
+}
+fn sql(_: rusqlite::Error) -> Error {
+    registry("Could not read or update orchestration state.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lifecycle_rejects_bypassing_validation_and_reopening_terminal_tasks() {
+        assert!(State::Created.permits(State::Queued));
+        assert!(!State::Queued.permits(State::Passed));
+        assert!(State::Testing.permits(State::Passed));
+        assert!(!State::Passed.permits(State::Running));
+        assert!(State::Running.permits(State::Crashed));
+        assert!(State::Recovering.permits(State::Waiting));
+    }
+}

@@ -52,12 +52,16 @@ pub async fn discover(directory: &Path, config: &Config) -> Report {
         .map(|(name, binary)| Provider {
             name,
             executable_on_path: process::executable(binary).is_some(),
-            managed_sessions: Observation::unsupported("Provider execution is outside Phase 1."),
-            sandbox_capabilities: Observation::unsupported(
-                "Provider sandbox policy has not been probed.",
+            managed_sessions: if binary == "codex" {
+                Observation::unavailable("Inspect the installed adapter with agentflow provider.")
+            } else {
+                Observation::unsupported("No AgentFlow adapter is installed for this provider.")
+            },
+            sandbox_capabilities: Observation::unavailable(
+                "Run agentflow provider --verify-sandbox to probe Codex.",
             ),
             native_subagent_control: Observation::unsupported(
-                "Native subagent control has not been probed.",
+                "AgentFlow manages independent Codex processes.",
             ),
         })
         .collect();

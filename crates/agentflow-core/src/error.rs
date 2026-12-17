@@ -28,6 +28,11 @@ pub enum ErrorCode {
     UnsafeResource,
     ResourceDeferred,
     ResourcePressure,
+    InvalidPlan,
+    ProviderUnavailable,
+    ProviderFailed,
+    ScopeViolation,
+    InvalidTransition,
 }
 
 #[derive(Debug, Serialize)]

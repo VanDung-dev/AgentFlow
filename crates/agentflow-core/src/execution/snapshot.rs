@@ -17,7 +17,7 @@ use crate::{
 
 pub(super) const UID: u64 = 65_532;
 
-pub(super) struct Source {
+pub(crate) struct Source {
     pub session: Session,
     pub workspace: PathBuf,
     pub branch: String,
@@ -32,11 +32,7 @@ pub(super) struct Payload {
     pub tar: File,
 }
 
-pub(super) async fn inspect(
-    manifest: &Path,
-    worker: &str,
-    git_timeout: Duration,
-) -> Result<Source> {
+pub(crate) fn read_session(manifest: &Path) -> Result<Session> {
     let path = manifest
         .canonicalize()
         .map_err(|_| invalid("Worktree manifest is inaccessible."))?;
@@ -55,14 +51,32 @@ pub(super) async fn inspect(
         || session.manifest != path
         || directory.file_name().and_then(|name| name.to_str())
             != Some(&format!("session-{}", session.session_id.simple()))
-        || !worker
-            .strip_prefix("worker-")
-            .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))
     {
         return Err(invalid(
-            "Manifest location or worker identity did not match the worktree session.",
+            "Manifest location did not match the worktree session.",
         ));
     }
+    Ok(session)
+}
+
+pub(crate) async fn inspect(
+    manifest: &Path,
+    worker: &str,
+    git_timeout: Duration,
+) -> Result<Source> {
+    let session = read_session(manifest)?;
+    if !worker
+        .strip_prefix("worker-")
+        .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(invalid(
+            "Worker identity did not match the worktree session.",
+        ));
+    }
+    let directory = session
+        .manifest
+        .parent()
+        .ok_or_else(|| invalid("Worktree manifest has no directory."))?;
     let worktree = session
         .worktrees
         .iter()
@@ -286,7 +300,7 @@ pub(super) fn verify_test_script(archive: &[u8], expected_digest: &str) -> Resul
     Ok(())
 }
 
-fn sha256(content: &[u8]) -> String {
+pub(crate) fn sha256(content: &[u8]) -> String {
     let mut digest = String::with_capacity(64);
     for byte in Sha256::digest(content) {
         write!(digest, "{byte:02x}").expect("writing to a String is infallible");

@@ -1,7 +1,7 @@
 mod docker;
 mod monitor;
-mod registry;
-mod snapshot;
+pub(crate) mod registry;
+pub(crate) mod snapshot;
 
 use std::{
     collections::HashSet,
@@ -136,6 +136,7 @@ pub struct RunRequest<'a> {
     pub build_script: &'a str,
     pub test_script: &'a str,
     pub priority: u8,
+    pub expected_revision: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,6 +156,12 @@ pub struct EngineStatus {
 
 pub fn status(config: &Config) -> Result<ResourceStatus> {
     Registry::open(config.execution.state_dir.as_deref(), false)?.status()
+}
+
+pub(crate) async fn check_environment(config: &Config, base_image: &str) -> Result<()> {
+    let docker = Docker::connect(config).await?;
+    docker.validate_limits(&config.execution)?;
+    docker.base(base_image).await
 }
 
 #[derive(Debug)]
@@ -185,6 +192,21 @@ impl RunIdentity {
 }
 
 pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> {
+    run_controlled(config, request, std::future::pending(), &|_| Ok(())).await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    Build,
+    Test,
+}
+
+pub(crate) async fn run_controlled(
+    config: &Config,
+    request: RunRequest<'_>,
+    cancelled: impl std::future::Future<Output = ()>,
+    stage: &dyn Fn(Phase) -> Result<()>,
+) -> Result<RunReport> {
     config.execution.validate()?;
     config.validate_resources()?;
     if request.priority > 100 {
@@ -206,6 +228,15 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
     docker.validate_limits(&config.execution)?;
     docker.base(request.base_image).await?;
     let source = snapshot::inspect(request.manifest, request.worker, config.git_timeout()).await?;
+    if request
+        .expected_revision
+        .is_some_and(|revision| revision != source.revision)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidWorkspace,
+            "Worker HEAD changed before managed validation.",
+        ));
+    }
 
     let state = registry::state_path(config.execution.state_dir.as_deref())?;
     if state.starts_with(&source.session.repository)
@@ -293,6 +324,7 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
         registry: &registry,
         policy: &config.execution,
         run: &identity,
+        stage,
     };
     let result = tokio::select! {
         biased;
@@ -301,6 +333,7 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
         } else {
             Error::new(ErrorCode::Io, "Could not install the managed execution interrupt handler.")
         }),
+        () = cancelled => Err(Error::new(ErrorCode::Cancelled, "Managed execution was cancelled.")),
         result = monitor.supervise(&mut supervisor, &identity, initial) => result,
         result = async {
             let payload = snapshot::prepare(&source, scripts, config.git_timeout(),
@@ -367,6 +400,7 @@ struct Runtime<'a> {
     registry: &'a Registry,
     policy: &'a ExecutionPolicy,
     run: &'a RunIdentity,
+    stage: &'a dyn Fn(Phase) -> Result<()>,
 }
 
 impl Runtime<'_> {
@@ -397,6 +431,7 @@ impl Runtime<'_> {
         report.build.container_id = Some(build.clone());
         report.build.image_id = Some(self.run.base_image.clone());
         self.docker.copy(&build, source.tar).await?;
+        (self.stage)(Phase::Build)?;
         self.validate(&build, &mut report.build).await?;
         self.registry.evidence(self.run, "build", &report.build)?;
         if report.build.status != Status::Passed {
@@ -439,6 +474,7 @@ impl Runtime<'_> {
             .await?;
         snapshot::verify_test_script(&script, &source.test_script_digest)?;
         report.test.script_sha256 = Some(source.test_script_digest);
+        (self.stage)(Phase::Test)?;
         self.validate(&test, &mut report.test).await?;
         self.registry.evidence(self.run, "test", &report.test)?;
         Ok(())

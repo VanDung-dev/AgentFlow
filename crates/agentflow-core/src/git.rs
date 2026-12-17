@@ -112,6 +112,82 @@ impl Git {
         self.capture(command, operation).await
     }
 
+    pub(crate) async fn commit_scoped(
+        &self,
+        paths: &[&str],
+        task: &str,
+        branch: &str,
+        revision: &str,
+    ) -> Result<String> {
+        self.require_worker_head(branch, revision).await?;
+        let mut add = self.without_filters().await?;
+        add.env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["add", "-A", "--"])
+            .args(paths);
+        self.capture(add, "scoped staging").await?;
+        let staged = self
+            .run(
+                &[
+                    "diff",
+                    "--cached",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    "--",
+                ],
+                "staged scope verification",
+            )
+            .await?;
+        if staged.is_empty() {
+            return self.head().await;
+        }
+        if staged
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .any(|entry| !paths.iter().any(|path| path.as_bytes() == entry))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeViolation,
+                "The index contains changes outside the provider edit set.",
+            ));
+        }
+        self.require_worker_head(branch, revision).await?;
+        let mut commit = self.without_filters().await?;
+        commit
+            .args([
+                "-c",
+                "user.name=AgentFlow",
+                "-c",
+                "user.email=agentflow@example.invalid",
+                "commit",
+                "--quiet",
+                "--no-gpg-sign",
+                "--message",
+            ])
+            .arg(format!("AgentFlow task {task}"));
+        self.capture(commit, "worker commit").await?;
+        self.head().await
+    }
+
+    async fn require_worker_head(&self, branch: &str, revision: &str) -> Result<()> {
+        let current = self
+            .run(
+                &["symbolic-ref", "--quiet", "HEAD"],
+                "assigned branch verification",
+            )
+            .await?;
+        if !branch.starts_with("agentflow/")
+            || process::single_line(&current).ok() != Some(&format!("refs/heads/{branch}"))
+            || self.head().await? != revision
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeViolation,
+                "The assigned worker branch or revision changed before commit.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn capture(&self, command: Command, operation: &str) -> Result<Vec<u8>> {
         process::capture(command, self.deadline)
             .await
