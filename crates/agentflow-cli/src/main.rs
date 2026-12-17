@@ -10,7 +10,7 @@ use agentflow_core::{
     config::Config,
     discovery,
     error::{Error, ErrorCode, Result},
-    execution, worktree,
+    execution, orchestration, provider, worktree,
 };
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
@@ -58,6 +58,26 @@ enum Action {
     },
     /// Read the last resource report and active reservations from the local registry.
     Status,
+    /// Coordinate the tasks of an AgentFlow worktree session.
+    Orchestrate {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        /// Authorize sending task context and accessible source to Codex.
+        #[arg(long)]
+        allow_remote_inference: bool,
+    },
+    /// Read or control one orchestration session.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// Inspect the Codex CLI adapter without starting inference.
+    Provider {
+        #[arg(long)]
+        verify_sandbox: bool,
+    },
     /// Preview or apply cleanup for one registered run.
     Gc {
         #[arg(long)]
@@ -69,6 +89,22 @@ enum Action {
     Worktree {
         #[command(subcommand)]
         action: WorktreeAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Read lifecycle states and validation references.
+    Status {
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
+    /// Request cancellation of a session or one explicitly selected task.
+    Cancel {
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        task: Option<String>,
     },
 }
 
@@ -122,7 +158,7 @@ async fn main() -> ExitCode {
         }
     };
     let json = cli.json;
-    let result = if matches!(cli.command, Action::Run { .. }) {
+    let result = if matches!(cli.command, Action::Run { .. } | Action::Orchestrate { .. }) {
         execute(cli).await
     } else {
         tokio::select! {
@@ -144,6 +180,60 @@ async fn main() -> ExitCode {
 async fn execute(cli: Cli) -> Result<u8> {
     let config = Config::load(cli.config.as_deref())?;
     match &cli.command {
+        Action::Orchestrate {
+            manifest,
+            plan,
+            allow_remote_inference,
+        } => {
+            let result =
+                orchestration::run(&config, plan, manifest, *allow_remote_inference).await?;
+            report_session(cli.json, &result)?;
+            return Ok(result.exit_code());
+        }
+        Action::Session {
+            action: SessionAction::Status { id },
+        } => {
+            let result = orchestration::status(&config, *id)?;
+            report_session(cli.json, &result)?;
+            return Ok(0);
+        }
+        Action::Session {
+            action: SessionAction::Cancel { id, task },
+        } => {
+            let result = orchestration::cancel(&config, *id, task.as_deref())?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                write_json(&mut out, &result)
+            } else {
+                writeln!(
+                    out,
+                    "Requested cancellation for {} task(s).",
+                    result.cancellation_requests
+                )
+            }
+            .map_err(output_error)?;
+            return Ok(0);
+        }
+        Action::Provider { verify_sandbox } => {
+            let adapter = provider::Codex::connect(&config).await?;
+            if *verify_sandbox {
+                adapter.verify(&config).await?;
+            }
+            let report = adapter.capabilities(*verify_sandbox);
+            let mut out = io::stdout().lock();
+            if cli.json {
+                write_json(&mut out, &report)
+            } else {
+                writeln!(
+                    out,
+                    "Codex {} using independent sessions. Sandbox {}.",
+                    report.version.as_deref().unwrap_or("version unavailable"),
+                    report.sandbox_probe
+                )
+            }
+            .map_err(output_error)?;
+            return Ok(0);
+        }
         Action::Run {
             manifest,
             worker,
@@ -161,6 +251,7 @@ async fn execute(cli: Cli) -> Result<u8> {
                     build_script,
                     test_script,
                     priority: *priority,
+                    expected_revision: None,
                 },
             )
             .await?;
@@ -229,9 +320,19 @@ async fn execute(cli: Cli) -> Result<u8> {
                 human::worktrees(&mut output, &session)
             }
         }
-        Action::Run { .. } | Action::Gc { .. } | Action::Status => unreachable!(),
+        _ => unreachable!(),
     }
     .map(|()| 0)
+    .map_err(output_error)
+}
+
+fn report_session(json: bool, report: &orchestration::SessionStatus) -> Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        write_json(&mut out, report)
+    } else {
+        human::orchestration(&mut out, report)
+    }
     .map_err(output_error)
 }
 

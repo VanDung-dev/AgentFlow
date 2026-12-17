@@ -374,7 +374,7 @@ fn doctor_reports_real_host_git_and_explicitly_unavailable_docker_when_disabled(
     );
     assert_eq!(
         report["providers"][0]["managed_sessions"]["status"],
-        "unsupported"
+        "unavailable"
     );
     let output = fixture
         .cli()

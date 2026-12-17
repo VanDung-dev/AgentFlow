@@ -5,6 +5,23 @@ use std::{
 
 use agentflow_core::{discovery::Report, observation::Observation, worktree::Session};
 
+pub fn orchestration(
+    out: &mut impl Write,
+    report: &agentflow_core::orchestration::SessionStatus,
+) -> io::Result<()> {
+    writeln!(out, "Orchestration session {}", report.session_id)?;
+    for task in &report.tasks {
+        writeln!(out, "  {} ({}) {:?}", task.id, task.worker, task.state)?;
+        if let Some(detail) = &task.detail {
+            writeln!(out, "    {detail}")?;
+        }
+        if let Some(run) = &task.validation_run {
+            writeln!(out, "    Validation run {run}")?;
+        }
+    }
+    Ok(())
+}
+
 pub fn resource_status(
     out: &mut impl Write,
     status: &agentflow_core::execution::ResourceStatus,
