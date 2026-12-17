@@ -23,7 +23,7 @@ use crate::{
         registry::{self, Registry},
         snapshot,
     },
-    provider::{Codex, Job, Provider, cancelled},
+    provider::{self, Job, Provider, Selection, cancelled},
     resources::State as PressureState,
     worktree::WorkspaceState,
 };
@@ -72,7 +72,7 @@ pub async fn run(
     if !remote_authorized {
         return Err(Error::new(
             ErrorCode::InvalidArguments,
-            "Use --allow-remote-inference to authorize sending the task and accessible source to Codex.",
+            "Use --allow-remote-inference to authorize sending the task and accessible source to the selected provider.",
         ));
     }
     let plan = Plan::load(plan_file)?;
@@ -102,9 +102,27 @@ pub async fn run(
     let _domain = registry.host_domain().await?;
     let lease = registry.orchestration_lease(session.session_id)?;
     let mut store = Store::new(registry, session.session_id);
-    let bytes =
-        serde_json::to_vec(&plan).map_err(|_| plan::invalid("Could not encode the task plan."))?;
-    store.initialize(&session.manifest, &plan, &snapshot::sha256(&bytes))?;
+    let settings = &config.providers;
+    let encoded = match settings.selected {
+        Selection::Codex => serde_json::to_vec(&plan),
+        Selection::Anthropic => serde_json::to_vec(&(
+            &plan,
+            &settings.anthropic_model,
+            &settings.anthropic_key_file,
+        )),
+        Selection::Ollama => serde_json::to_vec(&(
+            &plan,
+            &settings.ollama_model,
+            settings.ollama_port.unwrap_or(11434),
+        )),
+    }
+    .map_err(|_| plan::invalid("Could not encode the task plan."))?;
+    store.initialize(
+        &session.manifest,
+        &plan,
+        &snapshot::sha256(&encoded),
+        settings.selected.name(),
+    )?;
     store.reconcile_interrupted(true)?;
     if store
         .report()?
@@ -114,7 +132,12 @@ pub async fn run(
     {
         return store.report();
     }
-    if let Some(path) = config.providers.codex_auth_file.as_ref()
+    let credential = match settings.selected {
+        Selection::Codex => &settings.codex_auth_file,
+        Selection::Anthropic => &settings.anthropic_key_file,
+        Selection::Ollama => &None,
+    };
+    if let Some(path) = credential
         && let Ok(path) = path.canonicalize()
         && (path.starts_with(&session.repository)
             || session
@@ -126,12 +149,10 @@ pub async fn run(
             "The provider authentication file must be outside all source workspaces.",
         ));
     }
-    Codex::verify_auth(config)?;
     execution::check_environment(config, &plan.validation.base_image).await?;
-    let provider = Codex::connect(config).await?;
-    provider.verify(config).await?;
+    let provider = provider::connect(config).await?;
     let controller = Controller {
-        provider: &provider,
+        provider: provider.as_ref(),
         config,
         plan: &plan,
         manifest: &session.manifest,
@@ -583,6 +604,12 @@ fn packet(
         .iter()
         .map(|id| (id, &deps[id].result_commit))
         .collect();
+    if controller.config.providers.selected != Selection::Codex {
+        return serde_json::to_vec(&serde_json::json!({
+            "task": task, "worker_revision": source.revision, "dependency_commits": dependencies,
+        }))
+        .map_err(|_| plan::invalid("Could not encode the provider task packet."));
+    }
     let packet = serde_json::json!({
         "task": task, "base_commit": source.session.base_commit,
         "worker_revision": source.revision, "assigned_branch": source.branch,

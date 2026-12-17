@@ -1,9 +1,9 @@
 use std::{
     fs::{self, File, OpenOptions},
     future::Future,
-    io::{self, Read, Write},
+    io::{Read, Write},
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
         unix::process::CommandExt,
     },
@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use serde::Deserialize;
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
@@ -27,7 +26,10 @@ use crate::{
     process,
 };
 
-use super::{Capabilities, Edit, Job, Output, Provider, cancelled};
+use super::{
+    Capabilities, EDITS_SCHEMA, Job, Output, Provider, cancelled, decode_edits,
+    retain_lease_for_exec,
+};
 
 pub struct Codex {
     program: PathBuf,
@@ -60,13 +62,6 @@ multi_agent_v2 = false
 skill_mcp_dependency_install = false
 use_legacy_landlock = false
 "#;
-
-const SCHEMA: &str = r#"{
-  "type":"object","required":["edits"],"additionalProperties":false,
-  "properties":{"edits":{"type":"array","items":{"type":"object",
-    "required":["path","content"],"additionalProperties":false,
-    "properties":{"path":{"type":"string"},"content":{"type":["string","null"]}}}}}
-}"#;
 
 impl Codex {
     pub async fn connect(config: &Config) -> Result<Self> {
@@ -233,7 +228,7 @@ impl Codex {
             verified = self.verify_view(job.policy, job.view, &home) => verified?,
         }
         let schema = home.path.join("result.schema.json");
-        private_write(&schema, SCHEMA.as_bytes())?;
+        private_write(&schema, EDITS_SCHEMA.as_bytes())?;
         let mut input = tempfile::tempfile()
             .map_err(|_| unavailable("Could not initialize private Codex input."))?;
         input
@@ -317,17 +312,6 @@ impl Codex {
         }
         parse_events(&bytes)
     }
-}
-
-fn retain_lease_for_exec(lease: RawFd) -> io::Result<()> {
-    // SAFETY: called in a pre-exec hook with the coordinator's open lease descriptor.
-    unsafe {
-        let flags = libc::fcntl(lease, libc::F_GETFD);
-        if flags < 0 || libc::fcntl(lease, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
 }
 
 struct ProcessGroup {
@@ -442,11 +426,6 @@ fn private_write(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 fn parse_events(bytes: &[u8]) -> Result<Output> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Edits {
-        edits: Vec<Edit>,
-    }
     let input =
         std::str::from_utf8(bytes).map_err(|_| provider_failed("Codex events are not UTF-8."))?;
     let mut thread = None;
@@ -486,19 +465,16 @@ fn parse_events(bytes: &[u8]) -> Result<Output> {
     let (Some(thread), Some(text)) = (thread, final_edit) else {
         return Err(provider_failed("Codex did not return structured edits."));
     };
-    if !complete || text.len() > 512 * 1024 {
+    if !complete {
         return Err(provider_failed(
             "Codex returned incomplete or oversized edits.",
         ));
     }
-    let edits: Edits = serde_json::from_str(&text)
-        .map_err(|_| provider_failed("Codex result did not match the edit schema."))?;
-    if edits.edits.len() > 32 {
-        return Err(provider_failed("Codex exceeded the allowed edit count."));
-    }
+    let edits = decode_edits(&text)
+        .ok_or_else(|| provider_failed("Codex result did not match the bounded edit schema."))?;
     Ok(Output {
         thread: thread.to_string(),
-        edits: edits.edits,
+        edits,
     })
 }
 

@@ -1,6 +1,7 @@
 mod codex;
+mod messages;
 
-use std::{fs::File, future::Future, path::Path, pin::Pin};
+use std::{fs::File, future::Future, io, os::fd::RawFd, path::Path, pin::Pin};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -8,6 +9,79 @@ use tokio::sync::watch;
 use crate::{config::Config, error::Result};
 
 pub use codex::Codex;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    #[default]
+    Codex,
+    Anthropic,
+    Ollama,
+}
+
+impl Selection {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Anthropic => "anthropic",
+            Self::Ollama => "ollama",
+        }
+    }
+}
+
+pub async fn inspect(config: &Config, verify: bool) -> Result<Capabilities> {
+    if config.providers.selected == Selection::Codex {
+        let codex = Codex::connect(config).await?;
+        if verify {
+            codex.verify(config).await?;
+        }
+        Ok(codex.capabilities(verify))
+    } else {
+        Ok(messages::Adapter::connect(config).await?.capabilities())
+    }
+}
+
+pub(crate) async fn connect(config: &Config) -> Result<Box<dyn Provider>> {
+    if config.providers.selected == Selection::Codex {
+        Codex::verify_auth(config)?;
+        let codex = Codex::connect(config).await?;
+        codex.verify(config).await?;
+        Ok(Box::new(codex))
+    } else {
+        Ok(Box::new(messages::Adapter::connect(config).await?))
+    }
+}
+
+fn retain_lease_for_exec(lease: RawFd) -> io::Result<()> {
+    // SAFETY: called in a pre-exec hook with the coordinator's open lease descriptor.
+    unsafe {
+        let flags = libc::fcntl(lease, libc::F_GETFD);
+        if flags < 0 || libc::fcntl(lease, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+const EDITS_SCHEMA: &str = r#"{
+  "type":"object","required":["edits"],"additionalProperties":false,
+  "properties":{"edits":{"type":"array","items":{"type":"object",
+    "required":["path","content"],"additionalProperties":false,
+    "properties":{"path":{"type":"string"},"content":{"type":["string","null"]}}}}}
+}"#;
+
+fn decode_edits(text: &str) -> Option<Vec<Edit>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Edits {
+        edits: Vec<Edit>,
+    }
+    if text.len() > 512 * 1024 {
+        return None;
+    }
+    let result: Edits = serde_json::from_str(text).ok()?;
+    (result.edits.len() <= 32).then_some(result.edits)
+}
 
 #[derive(Debug, Serialize)]
 pub struct Capabilities {

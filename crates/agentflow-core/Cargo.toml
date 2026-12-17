@@ -2,6 +2,9 @@
 name = "agentflow-core"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+description = "Local orchestration, isolation, and recovery for AgentFlow"
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

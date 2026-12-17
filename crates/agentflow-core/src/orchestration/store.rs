@@ -153,7 +153,13 @@ impl Store {
         self.registry.connection()
     }
 
-    pub fn initialize(&mut self, manifest: &Path, plan: &Plan, digest: &str) -> Result<()> {
+    pub fn initialize(
+        &mut self,
+        manifest: &Path,
+        plan: &Plan,
+        digest: &str,
+        provider: &str,
+    ) -> Result<()> {
         let manifest = manifest
             .to_str()
             .ok_or_else(|| registry("Invalid orchestration manifest path."))?;
@@ -162,16 +168,16 @@ impl Store {
             .db()
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES (?1,?2,?3,'codex')",
-            params![session, manifest, digest]).map_err(sql)?;
+        tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES (?1,?2,?3,?4)",
+            params![session, manifest, digest, provider]).map_err(sql)?;
         let known: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1 AND manifest=?2 AND plan_digest=?3 AND provider='codex')",
-            params![session, manifest, digest], |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1 AND manifest=?2 AND plan_digest=?3 AND provider=?4)",
+            params![session, manifest, digest, provider], |row| row.get(0),
         ).map_err(sql)?;
         if !known {
             return Err(Error::new(
                 ErrorCode::InvalidPlan,
-                "A different plan is already registered for this worktree session.",
+                "A different plan or provider is already registered for this worktree session.",
             ));
         }
         for task in &plan.tasks {

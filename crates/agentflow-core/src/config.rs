@@ -66,7 +66,12 @@ impl Default for AgentPolicy {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderPolicy {
+    pub selected: crate::provider::Selection,
     pub codex_auth_file: Option<PathBuf>,
+    pub anthropic_key_file: Option<PathBuf>,
+    pub anthropic_model: Option<String>,
+    pub ollama_model: Option<String>,
+    pub ollama_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -324,10 +329,15 @@ impl Config {
                 .codex_auth_file
                 .as_ref()
                 .is_some_and(|path| !path.is_absolute())
+            || config
+                .providers
+                .anthropic_key_file
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
         {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
-                "Invalid agent limits or nonabsolute Codex credential path.",
+                "Invalid agent limits or nonabsolute provider credential path.",
             ));
         }
         Ok(config)
