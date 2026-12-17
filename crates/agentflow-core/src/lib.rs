@@ -7,6 +7,7 @@ pub mod observation;
 pub mod orchestration;
 pub mod provider;
 pub mod quality;
+pub mod recovery;
 pub mod resources;
 pub mod worktree;
 

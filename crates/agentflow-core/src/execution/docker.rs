@@ -265,26 +265,45 @@ impl Docker {
     }
 
     pub async fn running_managed(&self) -> Result<Vec<String>> {
-        let bytes = self
-            .run(&[
-                "container",
-                "ls",
-                "--no-trunc",
-                "--filter",
-                "label=io.agentflow.managed=true",
-                "--format",
-                "{{.ID}}",
-            ])
-            .await?;
+        self.managed("container", false).await
+    }
+
+    pub async fn managed(&self, kind: &str, include_stopped: bool) -> Result<Vec<String>> {
+        let mut args = vec![
+            kind,
+            "ls",
+            "--filter",
+            "label=io.agentflow.managed=true",
+            "--format",
+            if kind == "volume" {
+                "{{.Name}}"
+            } else {
+                "{{.ID}}"
+            },
+        ];
+        if kind != "volume" {
+            args.push("--no-trunc");
+        }
+        if kind == "image" || (kind == "container" && include_stopped) {
+            args.push("--all");
+        }
+        let bytes = self.run(&args).await?;
         let rows = std::str::from_utf8(&bytes)
-            .map_err(|_| unsafe_resource("Invalid running container inventory."))?;
+            .map_err(|_| unsafe_resource("Invalid managed Docker inventory."))?;
         rows.lines()
             .map(|id| {
-                if valid_id("container", id) {
+                if (kind == "volume"
+                    && !id.is_empty()
+                    && id.len() <= 255
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
+                    || valid_id(kind, id)
+                {
                     Ok(id.to_owned())
                 } else {
                     Err(unsafe_resource(
-                        "Invalid ID in running container inventory.",
+                        "Invalid identifier in managed Docker inventory.",
                     ))
                 }
             })
@@ -374,6 +393,11 @@ impl Docker {
                     let (id, name) = row.split_once('\t').ok_or_else(|| {
                         unsafe_resource("Docker returned an invalid ownership inventory.")
                     })?;
+                    if !valid_id(&resource.kind, id) || name.is_empty() {
+                        return Err(unsafe_resource(
+                            "Docker returned an invalid ownership inventory.",
+                        ));
+                    }
                     if id == reference || name == reference {
                         return Err(unsafe_resource(
                             "Resource appeared in inventory but could not be inspected.",
@@ -610,9 +634,23 @@ impl Object {
         Ok(())
     }
 
+    pub fn disposable_container(&self) -> bool {
+        self.mounts
+            .as_ref()
+            .is_some_and(|mounts| mounts.iter().all(|mount| mount.r#type == "tmpfs"))
+            && self
+                .host_config
+                .as_ref()
+                .is_some_and(|config| !config.privileged)
+            && self
+                .config
+                .as_ref()
+                .is_some_and(|config| config.user == "65532:65532")
+    }
+
     pub fn removable(&self, resource: &Resource) -> Result<()> {
         let safe = match resource.kind.as_str() {
-            "container" => self.inactive()?,
+            "container" => self.disposable_container() && self.inactive()?,
             "image" => {
                 let own_digest = resource
                     .name

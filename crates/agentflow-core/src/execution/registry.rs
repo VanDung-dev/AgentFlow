@@ -60,18 +60,45 @@ impl Registry {
             .write(true)
             .create(create)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
             .map_err(|_| registry_error("Could not open the SQLite registry."))?;
-        if !file
-            .metadata()
-            .is_ok_and(|info| info.is_file() && info.uid() == owner && info.mode() & 0o077 == 0)
-        {
+        if !file.metadata().is_ok_and(|info| {
+            info.is_file() && info.uid() == owner && info.mode() & 0o077 == 0 && info.nlink() == 1
+        }) {
             return Err(registry_error(
                 "The SQLite registry must be a private regular file.",
             ));
         }
-        let mut db = Connection::open(path).map_err(sql_error)?;
+        for name in [
+            "registry.sqlite3-journal",
+            "registry.sqlite3-wal",
+            "registry.sqlite3-shm",
+        ] {
+            match fs::symlink_metadata(directory.join(name)) {
+                Ok(info)
+                    if !(info.is_file()
+                        && info.uid() == owner
+                        && info.mode() & 0o077 == 0
+                        && info.nlink() == 1) =>
+                {
+                    return Err(registry_error(
+                        "An SQLite sidecar is not a private regular file.",
+                    ));
+                }
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(lock_io(error));
+                }
+                _ => {}
+            }
+        }
+        let mut db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql_error)?;
         db.busy_timeout(Duration::from_secs(2)).map_err(sql_error)?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
@@ -109,7 +136,7 @@ impl Registry {
             2 => migration
                 .execute_batch(include_str!("../orchestration/schema.sql"))
                 .map_err(sql_error)?,
-            3 | 4 => {}
+            3..=5 => {}
             _ => {
                 return Err(registry_error(
                     "Unsupported or uninitialized execution registry schema.",
@@ -119,6 +146,11 @@ impl Registry {
         if version < 4 {
             migration
                 .execute_batch(include_str!("../quality/schema.sql"))
+                .map_err(sql_error)?;
+        }
+        if version < 5 {
+            migration
+                .execute_batch(include_str!("../recovery/schema.sql"))
                 .map_err(sql_error)?;
         }
         migration.commit().map_err(sql_error)?;
@@ -134,9 +166,7 @@ impl Registry {
     }
 
     pub(crate) fn orchestration_lease(&self, id: Uuid) -> Result<File> {
-        let file = private_file(&self.directory.join(format!("session-{id}.lock")))?;
-        lock_file(&file, libc::LOCK_EX)?;
-        Ok(file)
+        exclusive_lock(&self.directory.join(format!("session-{id}.lock")))
     }
 
     pub(crate) fn quality_lease(&self, common_dir: &Path) -> Result<File> {
@@ -205,12 +235,14 @@ impl Registry {
             )
             .map_err(sql_error)?;
         tx.execute(
-            "INSERT OR IGNORE INTO sessions VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO sessions(id,project,repo,base,manifest) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest WHERE sessions.manifest IS NULL",
             params![
                 identity.session,
                 identity.project,
                 utf8(&source.session.repository)?,
-                source.session.base_commit
+                source.session.base_commit,
+                utf8(&source.session.manifest)?
             ],
         )
         .map_err(sql_error)?;
@@ -226,9 +258,9 @@ impl Registry {
         .map_err(sql_error)?;
         let valid: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions s JOIN workers w ON w.session=s.id
-             WHERE s.id=?1 AND s.project=?2 AND s.repo=?3 AND s.base=?4 AND w.id=?5 AND w.workspace=?6 AND w.branch=?7)",
+             WHERE s.id=?1 AND s.project=?2 AND s.repo=?3 AND s.base=?4 AND w.id=?5 AND w.workspace=?6 AND w.branch=?7 AND s.manifest=?8)",
             params![identity.session, identity.project, utf8(&source.session.repository)?,
-                source.session.base_commit, identity.worker, utf8(&source.workspace)?, source.branch],
+                source.session.base_commit, identity.worker, utf8(&source.workspace)?, source.branch, utf8(&source.session.manifest)?],
             |row| row.get(0),
         ).map_err(sql_error)?;
         if !valid {
@@ -263,9 +295,7 @@ impl Registry {
     }
 
     pub fn lease(&self, id: Uuid) -> Result<File> {
-        let file = private_file(&self.directory.join(format!("run-{id}.lock")))?;
-        lock_file(&file, libc::LOCK_EX)?;
-        Ok(file)
+        exclusive_lock(&self.directory.join(format!("run-{id}.lock")))
     }
 
     pub async fn host_domain(&self) -> Result<File> {
@@ -461,6 +491,37 @@ impl Registry {
                     .map_err(|_| registry_error("Invalid cleanup run identity."))
             })
             .collect()
+    }
+
+    pub(super) fn recovery_runs(&self, engine: Option<&str>) -> Result<Vec<Uuid>> {
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT r.id FROM runs r WHERE (?1 IS NULL OR r.engine=?1) AND (state='running'
+             OR EXISTS(SELECT 1 FROM resources x WHERE x.run=r.id AND x.state!='removed')
+             OR EXISTS(SELECT 1 FROM reservations a WHERE a.run=r.id AND a.released_at IS NULL))
+             ORDER BY r.started_at,r.id",
+            )
+            .map_err(sql_error)?;
+        query
+            .query_map([engine], |row| row.get::<_, String>(0))
+            .map_err(sql_error)?
+            .map(|id| {
+                Uuid::parse_str(&id.map_err(sql_error)?)
+                    .map_err(|_| registry_error("Invalid recovery run identity."))
+            })
+            .collect()
+    }
+
+    pub(super) fn owns_id(&self, engine: &str, kind: &str, id: &str) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM resources x JOIN runs r ON r.id=x.run
+             WHERE r.engine=?1 AND x.kind=?2 AND x.docker_id=?3 AND x.state!='removed')",
+                params![engine, kind, id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)
     }
 
     pub fn status(&self) -> Result<super::ResourceStatus> {
@@ -704,6 +765,12 @@ fn private_directory(path: &Path, create: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn exclusive_lock(path: &Path) -> Result<File> {
+    let file = private_file(path)?;
+    lock_file(&file, libc::LOCK_EX)?;
+    Ok(file)
+}
+
 fn private_file(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -891,6 +958,96 @@ mod tests {
             registry.cancel_axis(higher).unwrap().as_deref(),
             Some("memory")
         );
+    }
+
+    #[tokio::test]
+    async fn contention_preserves_reservations_and_applies_each_pressure_limit() {
+        const WRITERS: usize = 24;
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let source = source();
+        let config = Config::parse(
+            "[resources]\nmax_workloads=8\ncpu_budget_millis=2000\nmonitor_interval_seconds=10\n",
+        )
+        .unwrap();
+        let mut registry = Registry::open(Some(&state), true).unwrap();
+        for axis in ["healthy", "cpu", "memory", "storage"] {
+            let mut sample = healthy(now_ms());
+            match axis {
+                "cpu" => sample.host_cpu_used_percent = Some(99.0),
+                "memory" => sample.kernel_memory_pressure = Some(Level::Critical),
+                "storage" => sample.state_filesystem.as_mut().unwrap().available_bytes = 1024,
+                _ => {}
+            }
+            let report = registry.observe(axis, sample, &config).unwrap();
+            if axis != "healthy" {
+                assert_eq!(report.state, State::Critical);
+                assert_eq!(report.pressure.critical_axis(), axis);
+            }
+            let barrier = std::sync::Barrier::new(WRITERS);
+            let admitted = std::thread::scope(|scope| {
+                let threads = (0..WRITERS)
+                    .map(|index| {
+                        let (state, source, config, report, barrier) =
+                            (&state, &source, &config, &report, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let mut registry = Registry::open(Some(state), false).unwrap();
+                            let mut run = identity(source, index);
+                            run.engine = axis.to_owned();
+                            registry.register(
+                                source,
+                                run,
+                                config,
+                                Reservation::new(config, 50),
+                                report,
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                threads
+                    .into_iter()
+                    .filter_map(|thread| match thread.join().unwrap() {
+                        Ok(run) => Some(run),
+                        Err(error) => {
+                            assert_eq!(error.code, ErrorCode::ResourceDeferred, "{error}");
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if axis != "healthy" {
+                assert!(admitted.is_empty());
+                assert_eq!(registry.status().unwrap().reserved.workloads, 0);
+                continue;
+            }
+            let [healthy, crashed] = admitted.as_slice() else {
+                panic!("expected two admitted requests")
+            };
+            let healthy_id = Uuid::parse_str(&healthy.run).unwrap();
+            let crashed_id = Uuid::parse_str(&crashed.run).unwrap();
+            let lease = registry.lease(healthy_id).unwrap();
+            let pending = registry.plan(crashed, "build", "container").unwrap();
+            let view =
+                super::super::recovery::reconcile_runs(&mut registry, None, true, true, false)
+                    .await
+                    .unwrap();
+            assert!(
+                view.iter()
+                    .any(|run| run.id == healthy_id && run.state == "active")
+            );
+            assert_eq!(registry.lookup(healthy_id).unwrap().1, "running");
+            assert_eq!(registry.lookup(crashed_id).unwrap().1, "interrupted");
+            assert_eq!(registry.status().unwrap().reserved.workloads, 2);
+            drop(lease);
+            registry
+                .cleanup(crashed, &pending, "fixture_confirmed_removal", true)
+                .unwrap();
+            super::super::recovery::reconcile_runs(&mut registry, None, true, true, false)
+                .await
+                .unwrap();
+            assert_eq!(registry.status().unwrap().reserved.workloads, 0);
+        }
     }
 
     #[test]

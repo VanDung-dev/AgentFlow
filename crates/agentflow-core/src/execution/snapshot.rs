@@ -1,8 +1,9 @@
 use std::{
     collections::HashSet,
     fmt::Write as _,
-    fs::File,
+    fs::{self, File, OpenOptions},
     io::{Cursor, Read, Seek, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -33,24 +34,77 @@ pub(super) struct Payload {
 }
 
 pub(crate) fn read_session(manifest: &Path) -> Result<Session> {
-    let path = manifest
-        .canonicalize()
-        .map_err(|_| invalid("Worktree manifest is inaccessible."))?;
-    let directory = path
+    const LIMIT: u64 = 256 * 1024;
+    if manifest.file_name().and_then(|name| name.to_str()) != Some("session.json") {
+        return Err(invalid("Expected the managed session.json manifest."));
+    }
+    let directory = manifest
         .parent()
         .ok_or_else(|| invalid("Worktree manifest has no directory."))?;
-    if !std::fs::metadata(&path).is_ok_and(|info| info.is_file() && info.len() <= 256 * 1024) {
+    // SAFETY: geteuid takes no arguments and returns the effective user ID.
+    let user = unsafe { libc::geteuid() };
+    if !fs::symlink_metadata(directory)
+        .is_ok_and(|info| info.is_dir() && info.uid() == user && info.mode() & 0o077 == 0)
+    {
         return Err(invalid(
-            "Worktree manifest must be a regular file up to 256 KiB.",
+            "Worktree manifests require a private session directory.",
         ));
     }
-    let file = File::open(&path).map_err(|_| invalid("Worktree manifest is inaccessible."))?;
-    let session: Session = serde_json::from_reader(file.take(256 * 1024))
-        .map_err(|_| invalid("Invalid worktree manifest."))?;
+    let directory = directory
+        .canonicalize()
+        .map_err(|_| invalid("Worktree session directory is inaccessible."))?;
+    let path = directory.join("session.json");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|_| invalid("Worktree manifest is inaccessible."))?;
+    if !file.metadata().is_ok_and(|info| {
+        info.is_file()
+            && info.uid() == user
+            && info.mode() & 0o077 == 0
+            && info.nlink() == 1
+            && info.len() <= LIMIT
+    }) {
+        return Err(invalid(
+            "Worktree manifest must be a private regular file up to 256 KiB.",
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| invalid("Worktree manifest is inaccessible."))?;
+    if data.len() as u64 > LIMIT {
+        return Err(invalid("Worktree manifest exceeds the size bound."));
+    }
+    let session: Session =
+        serde_json::from_slice(&data).map_err(|_| invalid("Invalid worktree manifest."))?;
+    let mut workers = HashSet::new();
     if session.schema_version != 1
         || session.manifest != path
         || directory.file_name().and_then(|name| name.to_str())
             != Some(&format!("session-{}", session.session_id.simple()))
+        || !session.repository.is_absolute()
+        || !session.git_common_dir.is_absolute()
+        || !matches!(session.base_commit.len(), 40 | 64)
+        || !session
+            .base_commit
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || !(1..=usize::from(crate::worktree::MAX_WORKTREES_PER_REQUEST))
+            .contains(&session.worktrees.len())
+        || session.worktrees.iter().any(|worker| {
+            !(worker_id(&worker.worker_id)
+                || (worker.worker_id == "integration" && session.worktrees.len() == 1))
+                || !workers.insert(&worker.worker_id)
+                || worker.path != directory.join(&worker.worker_id)
+                || worker.branch
+                    != format!(
+                        "agentflow/{}/{}",
+                        session.session_id.simple(),
+                        worker.worker_id
+                    )
+        })
     {
         return Err(invalid(
             "Manifest location did not match the worktree session.",
@@ -59,17 +113,19 @@ pub(crate) fn read_session(manifest: &Path) -> Result<Session> {
     Ok(session)
 }
 
+fn worker_id(value: &str) -> bool {
+    value
+        .strip_prefix("worker-")
+        .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()) && n != "00")
+}
+
 pub(crate) async fn inspect(
     manifest: &Path,
     worker: &str,
     git_timeout: Duration,
 ) -> Result<Source> {
     let session = read_session(manifest)?;
-    if worker != "integration"
-        && !worker
-            .strip_prefix("worker-")
-            .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if worker != "integration" && !worker_id(worker) {
         return Err(invalid(
             "Worker identity did not match the worktree session.",
         ));
@@ -111,7 +167,10 @@ pub(crate) async fn inspect(
             "The worker must still be attached to its recorded branch.",
         ));
     }
-    if git.status().await?.has_changes {
+    if git.status().await?.has_changes
+        || git.merge_head().await?.is_some()
+        || git.has_recovery_markers().await?
+    {
         return Err(Error::new(
             ErrorCode::DirtyRepository,
             "Commit worker changes before requesting isolated execution.",

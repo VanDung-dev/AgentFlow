@@ -1,5 +1,6 @@
 mod docker;
 mod monitor;
+pub(crate) mod recovery;
 pub(crate) mod registry;
 pub(crate) mod snapshot;
 
@@ -254,6 +255,16 @@ pub(crate) async fn run_controlled(
     }
     let mut registry = Registry::open(Some(&state), true)?;
     let _domain = registry.host_domain().await?;
+    if config.recovery.enabled {
+        recovery::reconcile_runs(
+            &mut registry,
+            Some(&docker),
+            true,
+            config.recovery.cleanup_orphans,
+            true,
+        )
+        .await?;
+    }
     let mut monitor = monitor::Monitor::new(config, &docker, &state, &source.workspace);
     let sample = monitor.sample(&registry).await?;
     let initial = registry.observe(&docker.engine.id, sample, config)?;
@@ -280,6 +291,11 @@ pub(crate) async fn run_controlled(
     {
         if let Some(object) = docker.inspect_optional(resource).await? {
             object.owned(&registry.lookup(*run)?.0, resource)?;
+            if !object.disposable_container() {
+                return Err(deferred(
+                    "An active managed container has unexpected mounts or isolation metadata. Reconcile it before starting work.",
+                ));
+            }
         }
     }
     let id = Uuid::new_v4();
@@ -376,7 +392,7 @@ pub(crate) async fn run_controlled(
         &docker,
         &mut registry,
         &identity,
-        true,
+        CleanupMode::Remove,
         report.failure.is_some(),
     )
     .await;
@@ -573,7 +589,12 @@ pub async fn gc(config: &Config, run_id: Uuid, apply: bool) -> Result<CleanupRep
     if apply && state == "running" {
         registry.finish(&run, "interrupted")?;
     }
-    let entries = cleanup_resources(&docker, &mut registry, &run, apply, false).await?;
+    let mode = if apply {
+        CleanupMode::Remove
+    } else {
+        CleanupMode::Preview
+    };
+    let entries = cleanup_resources(&docker, &mut registry, &run, mode, false).await?;
     if apply {
         registry.release(&run)?;
     }
@@ -585,11 +606,18 @@ pub async fn gc(config: &Config, run_id: Uuid, apply: bool) -> Result<CleanupRep
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupMode {
+    Preview,
+    Reconcile,
+    Remove,
+}
+
 async fn cleanup_resources(
     docker: &Docker,
     registry: &mut Registry,
     run: &RunIdentity,
-    apply: bool,
+    mode: CleanupMode,
     stop_active: bool,
 ) -> Result<Vec<CleanupEntry>> {
     if run.engine != docker.engine.id {
@@ -600,15 +628,19 @@ async fn cleanup_resources(
     let mut entries = Vec::new();
     for mut resource in registry.resources(run)? {
         let mut stopped = false;
+        let mut observed = None;
         let action = match docker.inspect_optional(&resource).await {
             Ok(Some(mut object)) if object.owned(run, &resource).is_ok() => {
-                if apply && resource.id.is_none() {
+                observed = Some(object.id.clone());
+                if mode != CleanupMode::Preview && resource.id.is_none() {
                     registry.capture(run, &mut resource, object.id.clone())?;
                 }
-                if apply
-                    && stop_active
+                let can_stop = stop_active
                     && resource.kind == "container"
-                    && object.container_state().is_ok_and(|state| state.running)
+                    && object.disposable_container()
+                    && object.container_state().is_ok_and(|state| state.running);
+                if mode == CleanupMode::Remove
+                    && can_stop
                     && docker
                         .run(&["container", "stop", "--timeout", "2", "--", &object.id])
                         .await
@@ -622,9 +654,15 @@ async fn cleanup_resources(
                     }
                     object = updated;
                 }
-                if object.owned(run, &resource).is_err() || object.removable(&resource).is_err() {
+                if mode == CleanupMode::Reconcile {
                     "retained"
-                } else if !apply {
+                } else if mode == CleanupMode::Preview && can_stop {
+                    "would_stop"
+                } else if object.owned(run, &resource).is_err()
+                    || object.removable(&resource).is_err()
+                {
+                    "retained"
+                } else if mode == CleanupMode::Preview {
                     "would_remove"
                 } else {
                     let mut arguments = vec![resource.kind.as_str(), "rm"];
@@ -643,7 +681,7 @@ async fn cleanup_resources(
             Ok(None) => "deferred",
             _ => "unverified",
         };
-        if apply {
+        if mode != CleanupMode::Preview {
             registry.cleanup(
                 run,
                 &resource,
@@ -653,7 +691,7 @@ async fn cleanup_resources(
         }
         entries.push(CleanupEntry {
             role: resource.role,
-            resource_id: resource.id,
+            resource_id: resource.id.or(observed),
             action,
             stopped,
         });

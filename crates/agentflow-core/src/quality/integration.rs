@@ -117,6 +117,8 @@ async fn drive(context: &mut Context<'_>, mut candidate: Candidate) -> Result<Ca
             worktree::create_integration(&context.source, candidate.id, context.config)
                 .await
                 .map_err(|error| error.with_manifest(candidate.manifest.clone()))?;
+        } else {
+            worktree::reconcile(context.config, &candidate.manifest, true).await?;
         }
         let session = snapshot::read_session(&candidate.manifest)?;
         if session.session_id != candidate.id

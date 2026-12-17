@@ -1,5 +1,5 @@
 use std::{
-    fs::{DirBuilder, File},
+    fs::{self, DirBuilder, File},
     io::Write,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::{
     config::{Config, DirtyPolicy},
     error::{Error, ErrorCode, Result},
+    execution::{registry::exclusive_lock, snapshot::read_session},
     git::Git,
 };
 
@@ -44,6 +45,105 @@ pub struct Workspace {
 pub enum WorkspaceState {
     Planned,
     Created,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceRecovery {
+    pub worker: String,
+    pub path: PathBuf,
+    pub state: &'static str,
+    pub revision: Option<String>,
+    pub manifest_reconciled: bool,
+}
+
+pub(crate) async fn reconcile(
+    config: &Config,
+    manifest: &Path,
+    apply: bool,
+) -> Result<Vec<WorkspaceRecovery>> {
+    let session = read_session(manifest)?;
+    let directory = session
+        .manifest
+        .parent()
+        .expect("validated session directory");
+    let _lease = exclusive_lock(&directory.join("worktree.lock"))?;
+    let mut session = read_session(&session.manifest)?;
+    let git = Git::new(&session.repository, config.git_timeout())?;
+    if git.root().await? != session.repository || git.common_dir().await? != session.git_common_dir
+    {
+        return Err(unsafe_root(
+            "The manifest repository no longer matches its original Git directory.",
+        ));
+    }
+    let known = git.worktrees().await?;
+    let mut result = Vec::with_capacity(session.worktrees.len());
+    for worker in &session.worktrees {
+        let mut row = WorkspaceRecovery {
+            worker: worker.worker_id.clone(),
+            path: worker.path.clone(),
+            state: "unverified",
+            revision: None,
+            manifest_reconciled: false,
+        };
+        let registration = known.iter().find(|entry| entry.path == worker.path);
+        match fs::symlink_metadata(&worker.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                row.state = if registration.is_some() {
+                    "missing_checkout"
+                } else {
+                    "missing_registration"
+                };
+            }
+            Ok(info)
+                if info.is_dir()
+                    && worker.path.canonicalize().ok().as_ref() == Some(&worker.path) =>
+            {
+                if let Some(entry) = registration.filter(|entry| {
+                    !entry.prunable
+                        && !entry.bare
+                        && entry.branch.as_deref() == Some(&format!("refs/heads/{}", worker.branch))
+                }) {
+                    let linked = Git::new(&worker.path, config.git_timeout())?;
+                    if linked.root().await? == worker.path
+                        && linked.common_dir().await? == session.git_common_dir
+                    {
+                        let revision = linked.head().await?;
+                        if entry.head.as_ref() == Some(&revision) {
+                            row.state = if linked.has_conflicts().await? {
+                                "conflicted"
+                            } else if linked.merge_head().await?.is_some()
+                                || linked.has_recovery_markers().await?
+                            {
+                                "operation_pending"
+                            } else if linked.status().await?.has_changes {
+                                "changes_preserved"
+                            } else if revision != session.base_commit {
+                                "commits_preserved"
+                            } else if worker.state == WorkspaceState::Planned {
+                                "ready_to_adopt"
+                            } else {
+                                "verified"
+                            };
+                            row.revision = Some(revision);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        result.push(row);
+    }
+    if apply && result.iter().any(|row| row.state == "ready_to_adopt") {
+        for (worker, row) in session.worktrees.iter_mut().zip(&mut result) {
+            if row.state == "ready_to_adopt" {
+                worker.state = WorkspaceState::Created;
+                row.state = "verified";
+                row.manifest_reconciled = true;
+            }
+        }
+        persist(directory, &session)?;
+    }
+    Ok(result)
 }
 
 pub async fn create(
@@ -189,6 +289,7 @@ async fn provision(git: &Git, mut session: Session, config: &Config) -> Result<S
                 "Could not create a new private worktree session directory.",
             )
         })?;
+    let _lease = exclusive_lock(&directory.join("worktree.lock"))?;
     persist(&directory, &session)?;
     for index in 0..session.worktrees.len() {
         prepare(git, &session, &session.worktrees[index], config)

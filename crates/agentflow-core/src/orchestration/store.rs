@@ -31,6 +31,13 @@ pub enum State {
 }
 
 impl State {
+    pub(super) fn in_flight(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::Applying | Self::Building | Self::Testing
+        )
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Created => "created",
@@ -210,6 +217,61 @@ impl Store {
             session_id: session,
             tasks,
         })
+    }
+
+    pub(super) fn reconcile_interrupted(&mut self, apply: bool) -> Result<Vec<String>> {
+        let session = self.session.to_string();
+        let tx = self
+            .db()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let tasks = {
+            let mut statement = tx
+                .prepare(&format!(
+                    "SELECT {TASK_COLUMNS} FROM orchestration_tasks WHERE session=?1 ORDER BY id"
+                ))
+                .map_err(sql)?;
+            statement
+                .query_map([&session], task_row)
+                .map_err(sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql)?
+        };
+        let mut interrupted = Vec::new();
+        for task in tasks {
+            let mut state = task.state;
+            if state.in_flight() {
+                interrupted.push(task.id.clone());
+                if apply {
+                    change(
+                        &tx,
+                        &session,
+                        &task.id,
+                        state,
+                        State::Crashed,
+                        &Update {
+                            detail: Some(
+                                "Previous coordinator exited before recording completion. Workspace preserved.",
+                            ),
+                            ..Update::default()
+                        },
+                    )?;
+                    state = State::Crashed;
+                }
+            }
+            if apply && task.cancel_requested && !state.terminal() {
+                change(
+                    &tx,
+                    &session,
+                    &task.id,
+                    state,
+                    State::Cancelled,
+                    &Update::default(),
+                )?;
+            }
+        }
+        tx.commit().map_err(sql)?;
+        Ok(interrupted)
     }
 
     pub fn load(&mut self, task: &str) -> Result<TaskStatus> {

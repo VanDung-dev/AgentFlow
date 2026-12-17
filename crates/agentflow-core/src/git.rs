@@ -258,6 +258,39 @@ impl Git {
             .is_empty())
     }
 
+    pub(crate) async fn has_recovery_markers(&self) -> Result<bool> {
+        let value = self
+            .run(
+                &["rev-parse", "--absolute-git-dir"],
+                "worktree metadata path",
+            )
+            .await?;
+        let root = process::single_line(&value)
+            .map(Path::new)
+            .map_err(|_| unsupported("Git did not return a usable worktree metadata path."))?;
+        if !root.is_absolute() {
+            return Err(unsupported(
+                "Git returned a relative worktree metadata path.",
+            ));
+        }
+        for marker in [
+            "index.lock",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+            "BISECT_START",
+        ] {
+            match std::fs::symlink_metadata(root.join(marker)) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(unsupported("Git operation markers could not be inspected.")),
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn begin_merge(&self, branch: &str, base: &str, input: &str) -> Result<()> {
         self.require_worker_head(branch, base).await?;
         if self.merge_head().await?.is_some() || self.status().await?.has_changes {

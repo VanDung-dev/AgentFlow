@@ -22,6 +22,25 @@ pub struct Config {
     pub agents: AgentPolicy,
     pub providers: ProviderPolicy,
     pub quality: Option<crate::quality::Policy>,
+    pub recovery: RecoveryPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecoveryPolicy {
+    /// Reconcile interrupted execution before admitting new Docker work.
+    pub enabled: bool,
+    /// Stop and remove verified disposable objects when recovery is applied.
+    pub cleanup_orphans: bool,
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cleanup_orphans: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

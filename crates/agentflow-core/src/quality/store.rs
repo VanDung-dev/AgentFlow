@@ -84,7 +84,7 @@ impl Store {
         let session = self.session.to_string();
         let changed = self.db().execute(
             "UPDATE quality_assessments SET gates=?3,finished_at=CASE WHEN ?4 THEN unixepoch() ELSE NULL END
-             WHERE id=?1 AND session=?2 AND finished_at IS NULL",
+             WHERE id=?1 AND session=?2 AND finished_at IS NULL AND interrupted_at IS NULL",
             params![id.to_string(), session, encode(gates)?, finished],
         ).map_err(sql)?;
         if changed != 1 {

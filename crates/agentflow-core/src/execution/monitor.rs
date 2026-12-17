@@ -13,7 +13,7 @@ use crate::{
     resources::{Level, MemoryMeasure, Report, Sample, State, now_ms},
 };
 
-use super::{RunIdentity, cleanup_resources, docker::Docker, registry::Registry};
+use super::{CleanupMode, RunIdentity, cleanup_resources, docker::Docker, registry::Registry};
 
 pub(super) struct Monitor<'a> {
     config: &'a Config,
@@ -306,7 +306,7 @@ impl<'a> Monitor<'a> {
             };
             let (run, state) = registry.lookup(id)?;
             if state != "running" {
-                cleanup_resources(self.docker, registry, &run, true, false).await?;
+                cleanup_resources(self.docker, registry, &run, CleanupMode::Remove, false).await?;
                 registry.release(&run)?;
             }
         }

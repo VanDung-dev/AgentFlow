@@ -1,6 +1,6 @@
 mod codex;
 
-use std::{future::Future, path::Path, pin::Pin};
+use std::{fs::File, future::Future, path::Path, pin::Pin};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -31,6 +31,7 @@ pub struct Job<'a> {
     pub view: &'a Path,
     pub packet: &'a [u8],
     pub policy: &'a Config,
+    pub(crate) lease: &'a File,
 }
 
 #[derive(Debug)]

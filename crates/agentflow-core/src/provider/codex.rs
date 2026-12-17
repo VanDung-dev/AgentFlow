@@ -1,8 +1,9 @@
 use std::{
     fs::{self, File, OpenOptions},
     future::Future,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::{
+        fd::{AsRawFd, RawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
         unix::process::CommandExt,
     },
@@ -261,10 +262,12 @@ impl Codex {
             .kill_on_drop(true);
         command.as_std_mut().process_group(0);
         let cpu = job.policy.agents.process_cpu_seconds;
-        // SAFETY: the pre-exec hook only performs async-signal-safe setrlimit calls
-        // and immediate error returns. No parent state is modified.
+        let lease = job.lease.as_raw_fd();
+        // SAFETY: fcntl and setrlimit are async-signal-safe. Changing the child's
+        // descriptor flag leaves the parent's close-on-exec flag untouched.
         unsafe {
             command.pre_exec(move || {
+                retain_lease_for_exec(lease)?;
                 let limit = libc::rlimit {
                     rlim_cur: cpu as libc::rlim_t,
                     rlim_max: cpu as libc::rlim_t,
@@ -314,6 +317,17 @@ impl Codex {
         }
         parse_events(&bytes)
     }
+}
+
+fn retain_lease_for_exec(lease: RawFd) -> io::Result<()> {
+    // SAFETY: called in a pre-exec hook with the coordinator's open lease descriptor.
+    unsafe {
+        let flags = libc::fcntl(lease, libc::F_GETFD);
+        if flags < 0 || libc::fcntl(lease, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 struct ProcessGroup {
@@ -501,6 +515,30 @@ fn cancelled_error() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_lease_blocks_recovery_until_child_exits() {
+        use crate::execution::registry::exclusive_lock;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.lock");
+        let lease = exclusive_lock(&path).unwrap();
+        let fd = lease.as_raw_fd();
+        let mut child = std::process::Command::new("/bin/cat");
+        child.stdin(Stdio::piped()).stdout(Stdio::null());
+        // SAFETY: the hook only changes the inherited descriptor's exec flag.
+        unsafe {
+            child.pre_exec(move || retain_lease_for_exec(fd));
+        }
+        let mut child = child.spawn().unwrap();
+        drop(lease);
+        let blocked = exclusive_lock(&path).unwrap_err();
+        assert_eq!(blocked.code, ErrorCode::Busy);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(exclusive_lock(&path).is_ok());
+    }
+
     #[test]
     fn accepts_completed_events_and_rejects_failed_or_incomplete_turns() {
         let open = "{\"type\":\"thread.started\",\"thread_id\":\"a5e79f9e-cede-4a3f-8ab8-a16049ecf062\"}\n{\"type\":\"turn.started\"}\n";

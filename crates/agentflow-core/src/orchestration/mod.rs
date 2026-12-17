@@ -4,6 +4,7 @@ mod workspace;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     path::Path,
     time::Duration,
 };
@@ -54,6 +55,14 @@ pub fn cancel(config: &Config, session: Uuid, task: Option<&str>) -> Result<Canc
     })
 }
 
+pub(crate) fn reconcile_interrupted(
+    config: &Config,
+    session: Uuid,
+    apply: bool,
+) -> Result<Vec<String>> {
+    Store::open(config, session)?.reconcile_interrupted(apply)
+}
+
 pub async fn run(
     config: &Config,
     plan_file: &Path,
@@ -91,31 +100,12 @@ pub async fn run(
     }
     let registry = Registry::open(Some(&state), true)?;
     let _domain = registry.host_domain().await?;
-    let _lease = registry.orchestration_lease(session.session_id)?;
+    let lease = registry.orchestration_lease(session.session_id)?;
     let mut store = Store::new(registry, session.session_id);
     let bytes =
         serde_json::to_vec(&plan).map_err(|_| plan::invalid("Could not encode the task plan."))?;
     store.initialize(&session.manifest, &plan, &snapshot::sha256(&bytes))?;
-    // An existing session lease excludes another coordinator. Existing in-flight
-    // rows are therefore crash boundaries, never instructions to adopt a worker.
-    for task in store.report()?.tasks {
-        if matches!(
-            task.state,
-            State::Running | State::Applying | State::Building | State::Testing
-        ) {
-            store.transition(
-                &task.id,
-                State::Crashed,
-                Update {
-                    detail: Some("Previous coordinator exited before recording completion."),
-                    ..Update::default()
-                },
-            )?;
-        }
-        if task.cancel_requested && !task.state.terminal() {
-            store.transition(&task.id, State::Cancelled, Update::default())?;
-        }
-    }
+    store.reconcile_interrupted(true)?;
     if store
         .report()?
         .tasks
@@ -146,6 +136,7 @@ pub async fn run(
         plan: &plan,
         manifest: &session.manifest,
         session: session.session_id,
+        lease: &lease,
     };
     controller.coordinate(&mut store).await
 }
@@ -156,6 +147,7 @@ struct Controller<'a> {
     plan: &'a Plan,
     manifest: &'a Path,
     session: Uuid,
+    lease: &'a File,
 }
 
 impl Controller<'_> {
@@ -395,6 +387,7 @@ impl Controller<'_> {
                         view: &view.root,
                         packet: &packet,
                         policy: self.config,
+                        lease: self.lease,
                     },
                     cancel.clone(),
                 )
