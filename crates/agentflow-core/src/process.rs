@@ -30,24 +30,29 @@ impl Failure {
 }
 
 pub(crate) async fn capture(mut command: Command, deadline: Duration) -> Result<Vec<u8>, Failure> {
+    output(&mut command, deadline, OUTPUT_LIMIT, None).await
+}
+
+pub(crate) async fn output(
+    command: &mut Command,
+    deadline: Duration,
+    limit: u64,
+    input: Option<std::fs::File>,
+) -> Result<Vec<u8>, Failure> {
     command
-        .stdin(Stdio::null())
+        .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(|_| Failure::Io)?;
-    let mut stream = child
-        .stdout
-        .take()
-        .ok_or(Failure::Io)?
-        .take(OUTPUT_LIMIT + 1);
+    let mut stream = child.stdout.take().ok_or(Failure::Io)?.take(limit + 1);
     let mut output = Vec::new();
     let completed: Result<ExitStatus, Failure> = timeout(deadline, async {
         stream
             .read_to_end(&mut output)
             .await
             .map_err(|_| Failure::Io)?;
-        if output.len() as u64 > OUTPUT_LIMIT {
+        if output.len() as u64 > limit {
             return Err(Failure::OutputLimit);
         }
         child.wait().await.map_err(|_| Failure::Io)

@@ -16,6 +16,73 @@ pub struct Config {
     pub discovery: DiscoveryPolicy,
     pub docker: DockerPolicy,
     pub git: GitPolicy,
+    pub execution: ExecutionPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExecutionPolicy {
+    #[serde(skip_serializing)]
+    pub state_dir: Option<PathBuf>,
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
+    pub pids: u32,
+    pub timeout_seconds: u64,
+    pub snapshot_mib: u32,
+    pub network: ExecutionNetwork,
+    pub test_filesystem: TestFilesystem,
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            state_dir: None,
+            cpu_millis: 1000,
+            memory_mib: 512,
+            pids: 128,
+            timeout_seconds: 600,
+            snapshot_mib: 64,
+            network: ExecutionNetwork::None,
+            test_filesystem: TestFilesystem::ReadOnly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionNetwork {
+    #[default]
+    None,
+    Internal,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestFilesystem {
+    #[default]
+    ReadOnly,
+    Writable,
+}
+
+impl ExecutionPolicy {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self
+            .state_dir
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+            || !(50..=64_000).contains(&self.cpu_millis)
+            || !(64..=131_072).contains(&self.memory_mib)
+            || !(4..=4096).contains(&self.pids)
+            || !(1..=3600).contains(&self.timeout_seconds)
+            || !(1..=128).contains(&self.snapshot_mib)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "Invalid execution limits or nonabsolute state directory.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +194,7 @@ impl Config {
                 "The configured workspace root must be absolute.",
             ));
         }
+        config.execution.validate()?;
         Ok(config)
     }
 

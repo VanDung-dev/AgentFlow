@@ -52,6 +52,13 @@ pub(crate) struct Git {
 }
 
 impl Git {
+    pub(crate) async fn archive(&self, commit: &str, limit: u64) -> Result<Vec<u8>> {
+        let mut command = self.command();
+        command.args(["archive", "--format=tar", commit, "--"]);
+        process::output(&mut command, self.deadline, limit, None)
+            .await
+            .map_err(|error| Error::new(ErrorCode::GitFailed, error.reason()))
+    }
     pub(crate) fn new(directory: &Path, deadline: Duration) -> Result<Self> {
         let executable = process::executable("git").ok_or_else(|| {
             Error::new(

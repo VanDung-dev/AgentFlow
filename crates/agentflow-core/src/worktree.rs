@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
 
 pub const MAX_WORKTREES_PER_REQUEST: u16 = 32;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Session {
     pub schema_version: u32,
     pub session_id: Uuid,
@@ -31,7 +31,7 @@ pub struct Session {
     pub worktrees: Vec<Workspace>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Workspace {
     pub worker_id: String,
     pub branch: String,
@@ -39,7 +39,7 @@ pub struct Workspace {
     pub state: WorkspaceState,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceState {
     Planned,

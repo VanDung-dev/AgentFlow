@@ -1,4 +1,4 @@
-mod docker;
+pub(crate) mod docker;
 mod host;
 mod storage;
 

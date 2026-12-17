@@ -59,12 +59,21 @@ impl Docker {
     }
 }
 
-struct DockerCli {
-    executable: PathBuf,
+pub(crate) struct DockerCli {
+    pub(crate) executable: PathBuf,
     deadline: Duration,
 }
 
 impl DockerCli {
+    pub(crate) async fn configured_endpoint(deadline: Duration) -> Option<(PathBuf, String)> {
+        let cli = Self {
+            executable: process::executable("docker")?,
+            deadline,
+        };
+        let context = line(cli.query(&["context", "show"]).await);
+        let endpoint = cli.endpoint(&context).await.ok()?;
+        local_socket(&endpoint).then_some((cli.executable, endpoint))
+    }
     async fn query(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
         let mut command = Command::new(&self.executable);
         command.args(args);

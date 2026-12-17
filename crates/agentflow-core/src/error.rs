@@ -20,6 +20,12 @@ pub enum ErrorCode {
     Io,
     Timeout,
     Cancelled,
+    DockerUnavailable,
+    DockerFailed,
+    Registry,
+    Busy,
+    InvalidWorkspace,
+    UnsafeResource,
 }
 
 #[derive(Debug, Serialize)]
