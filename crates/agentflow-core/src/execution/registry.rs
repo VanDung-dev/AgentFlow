@@ -109,12 +109,17 @@ impl Registry {
             2 => migration
                 .execute_batch(include_str!("../orchestration/schema.sql"))
                 .map_err(sql_error)?,
-            3 => {}
+            3 | 4 => {}
             _ => {
                 return Err(registry_error(
                     "Unsupported or uninitialized execution registry schema.",
                 ));
             }
+        }
+        if version < 4 {
+            migration
+                .execute_batch(include_str!("../quality/schema.sql"))
+                .map_err(sql_error)?;
         }
         migration.commit().map_err(sql_error)?;
         Ok(Self {
@@ -130,6 +135,13 @@ impl Registry {
 
     pub(crate) fn orchestration_lease(&self, id: Uuid) -> Result<File> {
         let file = private_file(&self.directory.join(format!("session-{id}.lock")))?;
+        lock_file(&file, libc::LOCK_EX)?;
+        Ok(file)
+    }
+
+    pub(crate) fn quality_lease(&self, common_dir: &Path) -> Result<File> {
+        let id = super::snapshot::sha256(utf8(common_dir)?.as_bytes());
+        let file = private_file(&self.directory.join(format!("quality-{id}.lock")))?;
         lock_file(&file, libc::LOCK_EX)?;
         Ok(file)
     }

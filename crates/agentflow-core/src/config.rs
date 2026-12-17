@@ -21,6 +21,7 @@ pub struct Config {
     pub storage: StoragePolicy,
     pub agents: AgentPolicy,
     pub providers: ProviderPolicy,
+    pub quality: Option<crate::quality::Policy>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -292,6 +293,9 @@ impl Config {
         }
         config.execution.validate()?;
         config.validate_resources()?;
+        if let Some(policy) = &config.quality {
+            policy.validate()?;
+        }
         if !(1..=16).contains(&config.agents.max_workers)
             || !(1..=5).contains(&config.agents.max_attempts)
             || !(1..=7200).contains(&config.agents.timeout_seconds)

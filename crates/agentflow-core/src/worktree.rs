@@ -88,7 +88,7 @@ pub async fn create(
 
     let session_id = Uuid::new_v4();
     let directory = root.join(format!("session-{}", session_id.simple()));
-    let mut session = Session {
+    let session = Session {
         schema_version: 1,
         session_id,
         repository,
@@ -112,6 +112,74 @@ pub async fn create(
             .collect(),
     };
 
+    provision(&git, session, config).await
+}
+
+pub(crate) fn integration_manifest(session: &Session, candidate: Uuid) -> Result<PathBuf> {
+    let root = session
+        .manifest
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| unsafe_root("Could not resolve the managed workspace root."))?;
+    Ok(root
+        .join(format!("session-{}", candidate.simple()))
+        .join("session.json"))
+}
+
+pub(crate) async fn create_integration(
+    source: &Session,
+    candidate: Uuid,
+    config: &Config,
+) -> Result<Session> {
+    let manifest = integration_manifest(source, candidate)?;
+    let directory = manifest
+        .parent()
+        .expect("managed candidate directory")
+        .to_owned();
+    let root = validate_root(directory.parent())?;
+    let git = Git::new(&source.repository, config.git_timeout())?;
+    if git.root().await? != source.repository
+        || git.common_dir().await? != source.git_common_dir
+        || root.starts_with(&source.git_common_dir)
+        || git.worktrees().await?.iter().any(|tree| {
+            root.starts_with(
+                tree.path
+                    .canonicalize()
+                    .unwrap_or_else(|_| tree.path.clone()),
+            )
+        })
+    {
+        return Err(unsafe_root(
+            "Integration workspace overlaps Git metadata, an existing checkout, or a different repository.",
+        ));
+    }
+    let session = Session {
+        schema_version: 1,
+        session_id: candidate,
+        repository: source.repository.clone(),
+        git_common_dir: source.git_common_dir.clone(),
+        base_commit: source.base_commit.clone(),
+        dirty_policy: DirtyPolicy::CommittedHead,
+        parent_had_changes: git.status().await?.has_changes,
+        external_checkout_filters_enabled: false,
+        submodules_initialized: false,
+        manifest,
+        worktrees: vec![Workspace {
+            worker_id: "integration".into(),
+            branch: format!("agentflow/{}/integration", candidate.simple()),
+            path: directory.join("integration"),
+            state: WorkspaceState::Planned,
+        }],
+    };
+    provision(&git, session, config).await
+}
+
+async fn provision(git: &Git, mut session: Session, config: &Config) -> Result<Session> {
+    let directory = session
+        .manifest
+        .parent()
+        .expect("managed session directory")
+        .to_owned();
     DirBuilder::new()
         .mode(0o700)
         .create(&directory)
@@ -123,7 +191,7 @@ pub async fn create(
         })?;
     persist(&directory, &session)?;
     for index in 0..session.worktrees.len() {
-        prepare(&git, &session, &session.worktrees[index], config)
+        prepare(git, &session, &session.worktrees[index], config)
             .await
             .map_err(|error| error.with_manifest(session.manifest.clone()))?;
         session.worktrees[index].state = WorkspaceState::Created;

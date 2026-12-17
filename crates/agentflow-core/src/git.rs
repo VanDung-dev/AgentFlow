@@ -169,7 +169,7 @@ impl Git {
         self.head().await
     }
 
-    async fn require_worker_head(&self, branch: &str, revision: &str) -> Result<()> {
+    pub(crate) async fn require_worker_head(&self, branch: &str, revision: &str) -> Result<()> {
         let current = self
             .run(
                 &["symbolic-ref", "--quiet", "HEAD"],
@@ -186,6 +186,200 @@ impl Git {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) async fn is_ancestor(&self, ancestor: &str, revision: &str) -> Result<bool> {
+        match self
+            .run(
+                &["merge-base", "--is-ancestor", ancestor, revision],
+                "ancestry verification",
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error) if error.tool_exit_code == Some(1) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn changed_paths(&self, base: &str, revision: &str) -> Result<Vec<String>> {
+        let result = self
+            .run(
+                &[
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-z",
+                    base,
+                    revision,
+                    "--",
+                ],
+                "revision path comparison",
+            )
+            .await?;
+        result
+            .split(|b| *b == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                std::str::from_utf8(path)
+                    .map(str::to_owned)
+                    .map_err(|_| unsupported("Integration requires UTF-8 changed paths."))
+            })
+            .collect()
+    }
+
+    pub(crate) async fn merge_head(&self) -> Result<Option<String>> {
+        match self
+            .run(
+                &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+                "merge state",
+            )
+            .await
+        {
+            Ok(value) => process::single_line(&value)
+                .map(|value| Some(value.to_owned()))
+                .map_err(|_| {
+                    unsupported("The integration checkout contains an unsupported merge state.")
+                }),
+            Err(error) if error.tool_exit_code == Some(1) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn has_conflicts(&self) -> Result<bool> {
+        Ok(!self
+            .run(
+                &["ls-files", "--unmerged", "-z"],
+                "integration conflict inventory",
+            )
+            .await?
+            .is_empty())
+    }
+
+    pub(crate) async fn begin_merge(&self, branch: &str, base: &str, input: &str) -> Result<()> {
+        self.require_worker_head(branch, base).await?;
+        if self.merge_head().await?.is_some() || self.status().await?.has_changes {
+            return Err(Error::new(
+                ErrorCode::DirtyRepository,
+                "The integration checkout has pending changes or a merge in progress.",
+            ));
+        }
+        let names = self
+            .run(
+                &["config", "--includes", "--null", "--name-only", "--list"],
+                "merge configuration inspection",
+            )
+            .await?;
+        if names
+            .split(|byte| *byte == 0)
+            .any(|key| key.starts_with(b"merge.") && key.ends_with(b".driver"))
+        {
+            return Err(unsupported(
+                "Custom executable merge drivers are unsupported during controlled integration.",
+            ));
+        }
+        let mut command = self.without_filters().await?;
+        command.args([
+            "-c",
+            "user.name=AgentFlow",
+            "-c",
+            "user.email=agentflow@example.invalid",
+            "-c",
+            "rerere.enabled=false",
+            "-c",
+            "merge.renormalize=false",
+            "merge",
+            "--strategy=ort",
+            "--no-ff",
+            "--no-commit",
+            "--no-edit",
+            "--no-autostash",
+            "--no-gpg-sign",
+            "--no-verify-signatures",
+            "--",
+            input,
+        ]);
+        match self.capture(command, "controlled merge").await {
+            Ok(_) => Ok(()),
+            Err(_)
+                if self.merge_head().await?.as_deref() == Some(input)
+                    && self.has_conflicts().await? =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn finish_merge(
+        &self,
+        branch: &str,
+        base: &str,
+        input: &str,
+    ) -> Result<String> {
+        self.require_worker_head(branch, base).await?;
+        if self.merge_head().await?.as_deref() != Some(input) || self.has_conflicts().await? {
+            return Err(Error::new(
+                ErrorCode::IntegrationConflict,
+                "The recorded merge has unresolved paths or a different merge input.",
+            ));
+        }
+        let mut command = self.without_filters().await?;
+        command.args([
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "--untracked-files=all",
+            "-z",
+        ]);
+        let status = self
+            .capture(command, "integration staged resolution verification")
+            .await?;
+        if status
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .any(|entry| entry.get(1) != Some(&b' ') || entry.first() == Some(&b'?'))
+        {
+            return Err(Error::new(
+                ErrorCode::IntegrationConflict,
+                "The integration checkout contains unstaged or untracked changes. Preserve and stage the intended resolution before continuing.",
+            ));
+        }
+        let mut command = self.without_filters().await?;
+        command.args([
+            "-c",
+            "user.name=AgentFlow",
+            "-c",
+            "user.email=agentflow@example.invalid",
+            "-c",
+            "rerere.enabled=false",
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "--message",
+            "AgentFlow controlled integration",
+        ]);
+        self.capture(command, "integration commit").await?;
+        self.head().await
+    }
+
+    pub(crate) async fn merge_parents_match(
+        &self,
+        revision: &str,
+        base: &str,
+        input: &str,
+    ) -> Result<bool> {
+        let value = self
+            .run(
+                &["rev-list", "--parents", "-n", "1", revision, "--"],
+                "integration parent verification",
+            )
+            .await?;
+        Ok(process::single_line(&value)
+            .ok()
+            .is_some_and(|line| line.split_ascii_whitespace().eq([revision, base, input])))
     }
 
     async fn capture(&self, command: Command, operation: &str) -> Result<Vec<u8>> {

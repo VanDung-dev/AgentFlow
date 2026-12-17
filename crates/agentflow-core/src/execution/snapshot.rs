@@ -65,9 +65,10 @@ pub(crate) async fn inspect(
     git_timeout: Duration,
 ) -> Result<Source> {
     let session = read_session(manifest)?;
-    if !worker
-        .strip_prefix("worker-")
-        .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))
+    if worker != "integration"
+        && !worker
+            .strip_prefix("worker-")
+            .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))
     {
         return Err(invalid(
             "Worker identity did not match the worktree session.",

@@ -33,6 +33,9 @@ pub enum ErrorCode {
     ProviderFailed,
     ScopeViolation,
     InvalidTransition,
+    GateBlocked,
+    InvalidAttestation,
+    IntegrationConflict,
 }
 
 #[derive(Debug, Serialize)]
