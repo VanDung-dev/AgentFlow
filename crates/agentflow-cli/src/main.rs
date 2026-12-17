@@ -1,3 +1,4 @@
+mod cli_quality;
 mod human;
 
 use std::{
@@ -58,6 +59,10 @@ enum Action {
     },
     /// Read the last resource report and active reservations from the local registry.
     Status,
+    /// Run quality gates and record independent review or final approval.
+    Quality(cli_quality::QualityOptions),
+    /// Prepare and verify an integration proposal.
+    Integrate(cli_quality::IntegrationOptions),
     /// Coordinate the tasks of an AgentFlow worktree session.
     Orchestrate {
         #[arg(long)]
@@ -158,7 +163,15 @@ async fn main() -> ExitCode {
         }
     };
     let json = cli.json;
-    let result = if matches!(cli.command, Action::Run { .. } | Action::Orchestrate { .. }) {
+    let result = if matches!(
+        cli.command,
+        Action::Run { .. }
+            | Action::Orchestrate { .. }
+            | Action::Quality(cli_quality::QualityOptions {
+                action: cli_quality::QualityAction::Check { .. },
+                ..
+            })
+    ) {
         execute(cli).await
     } else {
         tokio::select! {
@@ -180,6 +193,10 @@ async fn main() -> ExitCode {
 async fn execute(cli: Cli) -> Result<u8> {
     let config = Config::load(cli.config.as_deref())?;
     match &cli.command {
+        Action::Quality(options) => return cli_quality::execute(&config, options, cli.json).await,
+        Action::Integrate(options) => {
+            return cli_quality::integrate(&config, options, cli.json).await;
+        }
         Action::Orchestrate {
             manifest,
             plan,
