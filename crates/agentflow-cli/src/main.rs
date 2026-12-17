@@ -69,7 +69,7 @@ enum Action {
         manifest: PathBuf,
         #[arg(long)]
         plan: PathBuf,
-        /// Authorize sending task context and accessible source to Codex.
+        /// Authorize sending task context and accessible source to the selected provider.
         #[arg(long)]
         allow_remote_inference: bool,
     },
@@ -78,7 +78,7 @@ enum Action {
         #[command(subcommand)]
         action: SessionAction,
     },
-    /// Inspect the Codex CLI adapter without starting inference.
+    /// Inspect the selected provider's capabilities without starting inference.
     Provider {
         #[arg(long)]
         verify_sandbox: bool,
@@ -252,20 +252,15 @@ async fn execute(cli: Cli) -> Result<u8> {
             return Ok(0);
         }
         Action::Provider { verify_sandbox } => {
-            let adapter = provider::Codex::connect(&config).await?;
-            if *verify_sandbox {
-                adapter.verify(&config).await?;
-            }
-            let report = adapter.capabilities(*verify_sandbox);
+            let report = provider::inspect(&config, *verify_sandbox).await?;
             let mut out = io::stdout().lock();
             if cli.json {
                 write_json(&mut out, &report)
             } else {
                 writeln!(
                     out,
-                    "Codex {} using independent sessions. Sandbox {}.",
-                    report.version.as_deref().unwrap_or("version unavailable"),
-                    report.sandbox_probe
+                    "{} using independent sessions. Sandbox {}.",
+                    report.provider, report.sandbox_probe
                 )
             }
             .map_err(output_error)?;

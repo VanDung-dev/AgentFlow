@@ -27,6 +27,11 @@ fn report(command: &mut Command, exit: i32) -> Value {
     serde_json::from_slice(&output(command, exit).stdout).unwrap()
 }
 
+fn installed_binary() -> std::ffi::OsString {
+    std::env::var_os("AGENTFLOW_INSTALL_TEST_BIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_agentflow").into())
+}
+
 fn git(repo: &Path, words: &[&str], exit: i32) -> String {
     String::from_utf8(
         output(
@@ -86,7 +91,7 @@ impl Fixture {
         git(&primary, &["commit", "-qm", "base"], 0);
         let base = git(&primary, &["rev-parse", "HEAD"], 0);
         let session = report(
-            Command::new(env!("CARGO_BIN_EXE_agentflow"))
+            Command::new(installed_binary())
                 .args(["--json", "--config"])
                 .arg(&policy)
                 .arg("--repo")
@@ -120,7 +125,7 @@ impl Fixture {
     }
 
     fn cli(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agentflow"));
+        let mut command = Command::new(installed_binary());
         command
             .env("HOME", &self.home)
             .env_remove("DOCKER_CONTEXT")

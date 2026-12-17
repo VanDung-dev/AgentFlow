@@ -2,9 +2,13 @@
 name = "agentflow"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+description = "Local runtime for isolated development workflows"
+readme = "../../README.md"
 
 [dependencies]
-agentflow-core = { path = "../agentflow-core" }
+agentflow-core = { version = "=0.1.0", path = "../agentflow-core" }
 clap = { version = "4", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
