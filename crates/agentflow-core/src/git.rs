@@ -1,0 +1,379 @@
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde::Serialize;
+use tokio::process::Command;
+
+use crate::{
+    error::{Error, ErrorCode, Result},
+    observation::Observation,
+    process::{self, Failure},
+};
+
+#[derive(Debug, Serialize)]
+pub struct GitDiscovery {
+    pub installation: Observation<String>,
+    pub repository: Observation<RepositoryReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RepositoryReport {
+    pub root: PathBuf,
+    pub common_dir: PathBuf,
+    pub head: Observation<String>,
+    pub status: Observation<CheckoutStatus>,
+    pub worktrees: Observation<Vec<Worktree>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckoutStatus {
+    pub has_changes: bool,
+    pub submodule_contents: Observation<bool>,
+    pub external_filters_enabled: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub bare: bool,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
+pub(crate) struct Git {
+    executable: PathBuf,
+    directory: PathBuf,
+    deadline: Duration,
+}
+
+impl Git {
+    pub(crate) fn new(directory: &Path, deadline: Duration) -> Result<Self> {
+        let executable = process::executable("git").ok_or_else(|| {
+            Error::new(
+                ErrorCode::GitUnavailable,
+                "Git is not installed on the trusted absolute PATH.",
+            )
+        })?;
+        Ok(Self {
+            executable,
+            directory: directory.to_owned(),
+            deadline,
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.executable);
+        for (key, _) in std::env::vars_os().filter(|(key, _)| process::git_environment(key)) {
+            command.env_remove(key);
+        }
+        command
+            .env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(&self.directory)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                "core.sparseCheckout=false",
+                "-c",
+                "index.sparse=false",
+                "-c",
+                "submodule.recurse=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+            ]);
+        command
+    }
+
+    pub(crate) async fn run(&self, args: &[&str], operation: &str) -> Result<Vec<u8>> {
+        let mut command = self.command();
+        command.args(args);
+        self.capture(command, operation).await
+    }
+
+    async fn capture(&self, command: Command, operation: &str) -> Result<Vec<u8>> {
+        process::capture(command, self.deadline)
+            .await
+            .map_err(|failure| {
+                let mut error = Error::new(
+                    if matches!(failure, Failure::Timeout) {
+                        ErrorCode::Timeout
+                    } else {
+                        ErrorCode::GitFailed
+                    },
+                    format!("Git {operation}: {}", failure.reason()),
+                );
+                if let Failure::Exit(code) = failure {
+                    error.tool_exit_code = code;
+                }
+                error
+            })
+    }
+
+    async fn without_filters(&self) -> Result<Command> {
+        let names = self
+            .run(
+                &["config", "--includes", "--null", "--name-only", "--list"],
+                "filter configuration inspection",
+            )
+            .await?;
+        let mut command = self.command();
+        for key in names.split(|byte| *byte == 0) {
+            let Some(key) = key.strip_prefix(b"filter.") else {
+                continue;
+            };
+            let Some(index) = key.iter().rposition(|byte| *byte == b'.') else {
+                continue;
+            };
+            let property = &key[index + 1..];
+            if matches!(property, b"clean" | b"smudge" | b"process" | b"required") {
+                let key = std::str::from_utf8(key)
+                    .map_err(|_| unsupported("Git filter configuration keys must be UTF-8."))?;
+                if index == 0 || key.contains('=') {
+                    return Err(unsupported("Invalid Git filter configuration."));
+                }
+                let value = if property == b"required" { "false" } else { "" };
+                command.arg("-c").arg(format!("filter.{key}={value}"));
+            }
+        }
+        Ok(command)
+    }
+
+    pub(crate) async fn root(&self) -> Result<PathBuf> {
+        let output = self
+            .run(
+                &["rev-parse", "--is-inside-work-tree"],
+                "repository detection",
+            )
+            .await;
+        match output {
+            Ok(output) if output == b"true\n" => {}
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorCode::NotRepository,
+                    "An existing non-bare Git checkout is required.",
+                ));
+            }
+            Err(error) => {
+                return Err(Error::new(
+                    if error.tool_exit_code == Some(128) {
+                        ErrorCode::NotRepository
+                    } else {
+                        error.code
+                    },
+                    "Git could not access a working tree at the selected path.",
+                ));
+            }
+        }
+        let output = self
+            .run(&["rev-parse", "--show-toplevel"], "worktree root detection")
+            .await?;
+        canonical_git_path(utf8_path(&output)?)
+    }
+
+    pub(crate) async fn common_dir(&self) -> Result<PathBuf> {
+        let output = self
+            .run(
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                "metadata path detection",
+            )
+            .await?;
+        canonical_git_path(utf8_path(&output)?)
+    }
+
+    pub(crate) async fn head(&self) -> Result<String> {
+        let output = self
+            .run(
+                &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                "HEAD resolution",
+            )
+            .await;
+        match output {
+            Ok(output) => {
+                let hash = process::single_line(&output)
+                    .map_err(|_| unsupported("Git returned an invalid HEAD."))?;
+                if !matches!(hash.len(), 40 | 64)
+                    || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err(unsupported(
+                        "Git returned an unsupported commit identifier.",
+                    ));
+                }
+                Ok(hash.to_owned())
+            }
+            Err(error) if error.tool_exit_code == Some(1) => Err(Error::new(
+                ErrorCode::NoCommit,
+                "The selected checkout has no committed HEAD.",
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn status(&self) -> Result<CheckoutStatus> {
+        let mut command = self.without_filters().await?;
+        command.args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=dirty",
+        ]);
+        let output = self.capture(command, "status").await?;
+        Ok(CheckoutStatus {
+            has_changes: !output.is_empty(),
+            submodule_contents: Observation::unsupported(
+                "Status covers the superproject and submodule revisions only.",
+            ),
+            external_filters_enabled: false,
+        })
+    }
+
+    pub(crate) async fn worktrees(&self) -> Result<Vec<Worktree>> {
+        let output = self
+            .run(
+                &["worktree", "list", "--porcelain", "-z"],
+                "worktree inventory",
+            )
+            .await?;
+        parse_worktrees(&output)
+    }
+
+    pub(crate) async fn materialize(&self, path: &str, commit: &str) -> Result<()> {
+        let mut command = self.without_filters().await?;
+        command
+            .arg(format!("--work-tree={path}"))
+            .args(["read-tree", "-m", "-u", commit]);
+        self.capture(command, "workspace checkout").await?;
+        Ok(())
+    }
+}
+
+fn canonical_git_path(path: PathBuf) -> Result<PathBuf> {
+    path.canonicalize()
+        .map_err(|_| unsupported("Git returned an inaccessible repository path."))
+}
+
+fn utf8_path(data: &[u8]) -> Result<PathBuf> {
+    std::str::from_utf8(data.strip_suffix(b"\n").unwrap_or(data))
+        .ok()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| unsupported("Only Git paths encoded as UTF-8 are supported."))
+}
+
+fn unsupported(message: &'static str) -> Error {
+    Error::new(ErrorCode::UnsupportedRepository, message)
+}
+
+fn parse_worktrees(data: &[u8]) -> Result<Vec<Worktree>> {
+    let mut list = Vec::new();
+    let mut current: Option<Worktree> = None;
+    for field in data.split(|byte| *byte == 0) {
+        let field = std::str::from_utf8(field)
+            .map_err(|_| unsupported("Only worktree inventory encoded as UTF-8 is supported."))?;
+        let (attribute, value) = field.split_once(' ').unwrap_or((field, ""));
+        match (attribute, &mut current) {
+            ("", Some(_)) => list.extend(current.take()),
+            ("", None) => {}
+            ("worktree", None) if Path::new(value).is_absolute() => {
+                current = Some(Worktree {
+                    path: value.into(),
+                    ..Worktree::default()
+                });
+            }
+            ("HEAD", Some(worktree)) => worktree.head = Some(value.to_owned()),
+            ("branch", Some(worktree)) => worktree.branch = Some(value.to_owned()),
+            ("bare", Some(worktree)) => worktree.bare = true,
+            ("detached", Some(worktree)) => worktree.detached = true,
+            ("locked", Some(worktree)) => worktree.locked = true,
+            ("prunable", Some(worktree)) => worktree.prunable = true,
+            ("worktree", _) | (_, None) => {
+                return Err(unsupported("Git returned an invalid worktree inventory."));
+            }
+            _ => {} // Future fields in Git's porcelain format.
+        }
+    }
+    if current.is_some() || list.is_empty() {
+        return Err(unsupported(
+            "Git returned an incomplete worktree inventory.",
+        ));
+    }
+    Ok(list)
+}
+
+pub(crate) fn observe<T>(result: Result<T>) -> Observation<T> {
+    match result {
+        Ok(value) => Observation::available(value),
+        Err(error) if error.code == ErrorCode::UnsupportedRepository => {
+            Observation::unsupported(error.message)
+        }
+        Err(error) => Observation::unavailable(error.message),
+    }
+}
+
+pub async fn discover(directory: &Path, deadline: Duration) -> GitDiscovery {
+    let git = match Git::new(directory, deadline) {
+        Ok(git) => git,
+        Err(error) => {
+            return GitDiscovery {
+                installation: Observation::unavailable(&error.message),
+                repository: Observation::unavailable(error.message),
+            };
+        }
+    };
+    let installation = observe(git.run(&["--version"], "version").await.and_then(|data| {
+        process::single_line(&data)
+            .map(str::to_owned)
+            .map_err(|_| unsupported("Git returned an invalid version."))
+    }));
+    let repository = match git.root().await {
+        Ok(root) => match git.common_dir().await {
+            Ok(common_dir) => {
+                let (head, status, worktrees) =
+                    tokio::join!(git.head(), git.status(), git.worktrees());
+                Observation::available(RepositoryReport {
+                    root,
+                    common_dir,
+                    head: observe(head),
+                    status: observe(status),
+                    worktrees: observe(worktrees),
+                })
+            }
+            Err(error) => observe(Err(error)),
+        },
+        Err(error) => observe(Err(error)),
+    };
+    GitDiscovery {
+        installation,
+        repository,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nul_delimited_paths_without_losing_whitespace() {
+        let result = parse_worktrees(b"worktree /my space\nline \0HEAD abc\0branch refs/heads/main\0locked reason\0\0worktree /worker\0HEAD abc\0detached\0prunable reason\0\0").unwrap();
+        assert_eq!(result[0].path, Path::new("/my space\nline "));
+        assert_eq!(result[0].branch.as_deref(), Some("refs/heads/main"));
+        assert!(result[0].locked);
+        assert!(result[1].prunable && result[1].detached);
+        assert!(parse_worktrees(b"branch refs/heads/main\0").is_err());
+    }
+}

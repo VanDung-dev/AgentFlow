@@ -1,0 +1,172 @@
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde::Deserialize;
+
+use crate::error::{Error, ErrorCode, Result};
+
+const MAX_POLICY_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub discovery: DiscoveryPolicy,
+    pub docker: DockerPolicy,
+    pub git: GitPolicy,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryPolicy {
+    pub probe_timeout_seconds: u64,
+}
+
+impl Default for DiscoveryPolicy {
+    fn default() -> Self {
+        Self {
+            probe_timeout_seconds: 5,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DockerPolicy {
+    pub enabled: bool,
+}
+
+impl Default for DockerPolicy {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GitPolicy {
+    pub workspace_root: Option<PathBuf>,
+    pub dirty_policy: DirtyPolicy,
+    pub operation_timeout_seconds: u64,
+}
+
+impl Default for GitPolicy {
+    fn default() -> Self {
+        Self {
+            workspace_root: None,
+            dirty_policy: DirtyPolicy::Reject,
+            operation_timeout_seconds: 60,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyPolicy {
+    #[default]
+    Reject,
+    CommittedHead,
+}
+
+impl Config {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        if !std::fs::metadata(path).is_ok_and(|info| info.is_file()) {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "Policy path must be a readable regular file.",
+            ));
+        }
+        let mut input = String::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(MAX_POLICY_BYTES + 1).read_to_string(&mut input))
+            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "Could not read policy as UTF-8."))?;
+        if input.len() as u64 > MAX_POLICY_BYTES {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "Policy exceeds 64 KiB.",
+            ));
+        }
+        Self::parse(&input)
+    }
+
+    pub fn parse(input: &str) -> Result<Self> {
+        let config: Self = toml::from_str(input).map_err(|error| {
+            // TOML errors can include policy values and source lines.
+            let message = error.span().map_or_else(
+                || "Invalid TOML policy or unsupported policy field.".to_owned(),
+                |span| {
+                    format!(
+                        "Invalid TOML policy or unsupported policy field near byte {}.",
+                        span.start
+                    )
+                },
+            );
+            Error::new(ErrorCode::InvalidConfig, message)
+        })?;
+        if !(1..=60).contains(&config.discovery.probe_timeout_seconds)
+            || !(1..=900).contains(&config.git.operation_timeout_seconds)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "Probe timeout must be 1 to 60 seconds and Git operation timeout must be 1 to 900 seconds.",
+            ));
+        }
+        if config
+            .git
+            .workspace_root
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "The configured workspace root must be absolute.",
+            ));
+        }
+        Ok(config)
+    }
+
+    pub fn probe_timeout(&self) -> Duration {
+        Duration::from_secs(self.discovery.probe_timeout_seconds)
+    }
+
+    pub fn git_timeout(&self) -> Duration {
+        Duration::from_secs(self.git.operation_timeout_seconds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_conservative_and_overrides_load() {
+        let config =
+            Config::parse("[git]\ndirty_policy = 'committed_head'\n[docker]\nenabled = false")
+                .unwrap();
+        assert_eq!(config.git.dirty_policy, DirtyPolicy::CommittedHead);
+        assert_eq!(config.git_timeout(), Duration::from_secs(60));
+        assert!(!config.docker.enabled);
+        assert_eq!(Config::default().git.dirty_policy, DirtyPolicy::Reject);
+    }
+
+    #[test]
+    fn policy_rejects_unknown_fields_and_invalid_values() {
+        for input in [
+            "[docker]\nprivileged = true",
+            "[git]\nworkspace_root = 'relative'",
+            "[git]\noperation_timeout_seconds = 901",
+            "[discovery]\nprobe_timeout_seconds = 0",
+            "[git]\ndirty_policy = 'force'",
+        ] {
+            assert_eq!(
+                Config::parse(input).unwrap_err().code,
+                ErrorCode::InvalidConfig
+            );
+        }
+    }
+}
