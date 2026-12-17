@@ -10,7 +10,7 @@ use agentflow_core::{
     config::Config,
     discovery,
     error::{Error, ErrorCode, Result},
-    worktree,
+    execution, worktree,
 };
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
@@ -39,6 +39,27 @@ struct Cli {
 enum Action {
     /// Inspect host, Docker, Git, and installed provider executables.
     Doctor,
+    /// Build and test the committed source of a managed worker in Docker.
+    Run {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        worker: String,
+        /// Full immutable ID of a preloaded Linux image with /bin/sh.
+        #[arg(long)]
+        base_image: String,
+        #[arg(long)]
+        build_script: String,
+        #[arg(long)]
+        test_script: String,
+    },
+    /// Preview or apply cleanup for one registered run.
+    Gc {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Manage dedicated Git worktrees.
     Worktree {
         #[command(subcommand)]
@@ -96,23 +117,68 @@ async fn main() -> ExitCode {
         }
     };
     let json = cli.json;
-    let result = tokio::select! {
+    let result = if matches!(cli.command, Action::Run { .. }) {
+        execute(cli).await
+    } else {
+        tokio::select! {
         biased;
         signal = tokio::signal::ctrl_c() => Err(if signal.is_ok() {
             Error::new(ErrorCode::Cancelled, "Operation interrupted. Any started worktree session is preserved under its workspace root.")
         } else {
             Error::new(ErrorCode::Io, "Could not install the interrupt handler.")
         }),
-        output = execute(cli) => output,
+            output = execute(cli) => output,
+        }
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(error) => report_error(json, &error),
     }
 }
 
-async fn execute(cli: Cli) -> Result<()> {
+async fn execute(cli: Cli) -> Result<u8> {
     let config = Config::load(cli.config.as_deref())?;
+    match &cli.command {
+        Action::Run {
+            manifest,
+            worker,
+            base_image,
+            build_script,
+            test_script,
+        } => {
+            let result = execution::run(
+                &config,
+                execution::RunRequest {
+                    manifest,
+                    worker,
+                    base_image,
+                    build_script,
+                    test_script,
+                },
+            )
+            .await?;
+            let mut output = io::stdout().lock();
+            let formatted = if cli.json {
+                write_json(&mut output, &result)
+            } else {
+                human::execution(&mut output, &result)
+            };
+            formatted.map_err(output_error)?;
+            return Ok(result.exit_code());
+        }
+        Action::Gc { run, apply } => {
+            let result = execution::gc(&config, *run, *apply).await?;
+            let mut output = io::stdout().lock();
+            let formatted = if cli.json {
+                write_json(&mut output, &result)
+            } else {
+                human::cleanup(&mut output, &result)
+            };
+            formatted.map_err(output_error)?;
+            return Ok(result.exit_code());
+        }
+        _ => {}
+    }
     let directory = cli
         .repo
         .canonicalize()
@@ -145,8 +211,14 @@ async fn execute(cli: Cli) -> Result<()> {
                 human::worktrees(&mut output, &session)
             }
         }
+        Action::Run { .. } | Action::Gc { .. } => unreachable!(),
     }
-    .map_err(|_| Error::new(ErrorCode::Io, "Could not write command output."))
+    .map(|()| 0)
+    .map_err(output_error)
+}
+
+fn output_error(_: io::Error) -> Error {
+    Error::new(ErrorCode::Io, "Could not write command output.")
 }
 
 fn report_error(json: bool, error: &Error) -> ExitCode {

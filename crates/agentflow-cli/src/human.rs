@@ -5,6 +5,44 @@ use std::{
 
 use agentflow_core::{discovery::Report, observation::Observation, worktree::Session};
 
+pub fn execution(
+    out: &mut impl Write,
+    report: &agentflow_core::execution::RunReport,
+) -> io::Result<()> {
+    writeln!(out, "Run {} at {}", report.run_id, report.source_commit)?;
+    writeln!(
+        out,
+        "  Docker Engine {} ({})",
+        report.engine_version, report.engine_architecture
+    )?;
+    for (label, evidence) in [("Build", &report.build), ("Test", &report.test)] {
+        writeln!(
+            out,
+            "  {label} {:?}, exit {:?}",
+            evidence.status, evidence.exit_code
+        )?;
+    }
+    if let Some(error) = &report.failure {
+        writeln!(out, "  {error}")?;
+    }
+    for entry in &report.cleanup {
+        writeln!(out, "  Cleanup {} {}", entry.role, entry.action)?;
+    }
+    Ok(())
+}
+
+pub fn cleanup(
+    out: &mut impl Write,
+    report: &agentflow_core::execution::CleanupReport,
+) -> io::Result<()> {
+    let mode = if report.dry_run { "preview" } else { "apply" };
+    writeln!(out, "Cleanup {mode} for run {}", report.run_id)?;
+    for entry in &report.entries {
+        writeln!(out, "  {} {}", entry.role, entry.action)?;
+    }
+    Ok(())
+}
+
 fn show<T>(
     out: &mut impl Write,
     label: &str,
