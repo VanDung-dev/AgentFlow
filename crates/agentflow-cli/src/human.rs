@@ -5,6 +5,39 @@ use std::{
 
 use agentflow_core::{discovery::Report, observation::Observation, worktree::Session};
 
+pub fn resource_status(
+    out: &mut impl Write,
+    status: &agentflow_core::execution::ResourceStatus,
+) -> io::Result<()> {
+    let held = status.reserved;
+    writeln!(
+        out,
+        "Reserved {} workload(s), {} millicores, {} memory bytes, {} estimated disk bytes",
+        held.workloads, held.cpu_millis, held.memory_bytes, held.storage_bytes
+    )?;
+    if status.unknown_reservations != 0 {
+        writeln!(
+            out,
+            "  Unknown legacy reservations {}",
+            status.unknown_reservations
+        )?;
+    }
+    for engine in &status.engines {
+        let view = &engine.report;
+        writeln!(
+            out,
+            "Engine {} {:?} (sample Unix ms {})",
+            engine.engine_id, view.state, view.sample.measured_at_ms
+        )?;
+        writeln!(
+            out,
+            "  CPU {:?}, memory {:?}, storage {:?}, telemetry {:?}",
+            view.pressure.cpu, view.pressure.memory, view.pressure.storage, view.pressure.telemetry
+        )?;
+    }
+    Ok(())
+}
+
 pub fn execution(
     out: &mut impl Write,
     report: &agentflow_core::execution::RunReport,

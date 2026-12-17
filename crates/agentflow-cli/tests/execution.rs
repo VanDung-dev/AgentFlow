@@ -41,6 +41,14 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 fn agentflow(policy: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentflow"));
+    let home = policy.parent().unwrap().join("fixture-home");
+    fs::create_dir_all(&home).unwrap();
+    if std::env::var_os("DOCKER_CONFIG").is_none()
+        && let Some(user_home) = std::env::var_os("HOME")
+    {
+        cmd.env("DOCKER_CONFIG", PathBuf::from(user_home).join(".docker"));
+    }
+    cmd.env("HOME", home);
     cmd.arg("--json").arg("--config").arg(policy);
     cmd
 }
@@ -307,6 +315,115 @@ fn two_revisions_execute_in_separate_containers_and_cleanup_preserves_unrelated_
     assert_eq!(timed_out["build"]["status"], "timed_out");
     assert_eq!(timed_out["test"]["status"], "skipped");
     assert_eq!(timed_out["cleanup"][0]["action"], "removed");
+
+    for index in 0..2 {
+        let worker = path_at(&session, index);
+        fs::write(worker.join("build.sh"), "sleep 6\ncat value > artifact\n").unwrap();
+        fs::write(worker.join("test.sh"), "cmp value artifact\n").unwrap();
+        git(worker, &["add", "."]);
+        git(worker, &["commit", "-qm", "bounded concurrent test"]);
+    }
+    fs::write(&policy, format!("[execution]\nstate_dir={}\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=20\n[resources]\nmax_workloads=2\ncpu_budget_millis=500\n",
+        serde_json::to_string(&state).unwrap())).unwrap();
+    db.execute_batch(
+        "CREATE TABLE fixture_peak (workloads INTEGER NOT NULL);
+         CREATE TRIGGER fixture_active AFTER INSERT ON reservations
+         BEGIN INSERT INTO fixture_peak SELECT count(*) FROM reservations WHERE released_at IS NULL; END;",
+    ).unwrap();
+    std::thread::scope(|scope| {
+        let first =
+            scope.spawn(|| json(&mut run_worker(&policy, &manifest, "worker-01", &base), 0));
+        let second =
+            scope.spawn(|| json(&mut run_worker(&policy, &manifest, "worker-02", &base), 0));
+        assert_ne!(
+            first.join().unwrap()["run_id"],
+            second.join().unwrap()["run_id"]
+        );
+    });
+    let peak: i64 = db
+        .query_row("SELECT max(workloads) FROM fixture_peak", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(peak, 2);
+    let view = json(agentflow(&policy).arg("status"), 0);
+    assert_eq!(view["reserved"]["workloads"], 0);
+    assert!(view["engines"][0]["report"]["sample"]["docker_storage_rows"].is_array());
+
+    // Simulate throttling after the container starts, then storage pressure after
+    // the live CPU control succeeds. The workload only sleeps.
+    fs::write(workspace.join("build.sh"), "sleep 30\n").unwrap();
+    git(workspace, &["add", "."]);
+    git(
+        workspace,
+        &["commit", "-qm", "synthetic pressure cancellation"],
+    );
+    db.execute_batch(
+        "CREATE TRIGGER fixture_throttle AFTER UPDATE OF current_json ON resource_status
+         WHEN EXISTS(SELECT 1 FROM resources x JOIN reservations a ON a.run=x.run
+                     WHERE a.released_at IS NULL AND x.role='build' AND x.state='created')
+         BEGIN UPDATE resource_status SET current_json=json_set(current_json,'$.state','throttled',
+                    '$.clear_since_ms',NULL) WHERE engine=NEW.engine; END;
+         CREATE TRIGGER fixture_pressure AFTER INSERT ON control_events
+         WHEN NEW.action='cpu_millis'
+         BEGIN UPDATE reservations SET cancel_axis='storage' WHERE run=NEW.run; END;",
+    )
+    .unwrap();
+    let cancelled = json(&mut run_worker(&policy, &manifest, "worker-01", &base), 1);
+    assert_eq!(cancelled["failure"]["code"], "resource_pressure");
+    assert_eq!(cancelled["build"]["status"], "cancelled");
+    assert_eq!(cancelled["cleanup"][0]["stopped"], true);
+    assert_eq!(cancelled["cleanup"][0]["action"], "removed");
+    assert_eq!(
+        db.query_row(
+            "SELECT value FROM control_events WHERE run=?1 AND action='cpu_millis'",
+            [cancelled["run_id"].as_str().unwrap()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        125
+    );
+    db.execute_batch("DROP TRIGGER fixture_pressure; DROP TRIGGER fixture_throttle")
+        .unwrap();
+
+    let registered: i64 = db
+        .query_row("SELECT count(*) FROM runs", [], |row| row.get(0))
+        .unwrap();
+    fs::write(
+        &policy,
+        format!(
+            "[execution]\nstate_dir={}\n[storage]\nminimum_free_space_gb=100000\n",
+            serde_json::to_string(&state).unwrap()
+        ),
+    )
+    .unwrap();
+    let deferred = output(&mut run_worker(&policy, &manifest, "worker-02", &base), 75);
+    let failure: Value = serde_json::from_slice(&deferred.stderr).unwrap();
+    assert_eq!(failure["error"]["code"], "resource_deferred");
+    assert_eq!(
+        json(agentflow(&policy).arg("status"), 0)["engines"][0]["report"]["pressure"]["storage"],
+        "critical"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        registered
+    );
+}
+
+fn run_worker(policy: &Path, manifest: &Path, worker: &str, base: &str) -> Command {
+    let mut command = agentflow(policy);
+    command.args(["run", "--manifest"]).arg(manifest).args([
+        "--worker",
+        worker,
+        "--base-image",
+        base,
+        "--build-script",
+        "build.sh",
+        "--test-script",
+        "test.sh",
+    ]);
+    command
 }
 
 fn path_at(session: &Value, index: usize) -> &Path {

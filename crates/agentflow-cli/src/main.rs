@@ -52,7 +52,12 @@ enum Action {
         build_script: String,
         #[arg(long)]
         test_script: String,
+        /// Priority used to choose which workload to stop under pressure.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
+        priority: u8,
     },
+    /// Read the last resource report and active reservations from the local registry.
+    Status,
     /// Preview or apply cleanup for one registered run.
     Gc {
         #[arg(long)]
@@ -145,6 +150,7 @@ async fn execute(cli: Cli) -> Result<u8> {
             base_image,
             build_script,
             test_script,
+            priority,
         } => {
             let result = execution::run(
                 &config,
@@ -154,6 +160,7 @@ async fn execute(cli: Cli) -> Result<u8> {
                     base_image,
                     build_script,
                     test_script,
+                    priority: *priority,
                 },
             )
             .await?;
@@ -165,6 +172,17 @@ async fn execute(cli: Cli) -> Result<u8> {
             };
             formatted.map_err(output_error)?;
             return Ok(result.exit_code());
+        }
+        Action::Status => {
+            let result = execution::status(&config)?;
+            let mut output = io::stdout().lock();
+            if cli.json {
+                write_json(&mut output, &result)
+            } else {
+                human::resource_status(&mut output, &result)
+            }
+            .map_err(output_error)?;
+            return Ok(0);
         }
         Action::Gc { run, apply } => {
             let result = execution::gc(&config, *run, *apply).await?;
@@ -211,7 +229,7 @@ async fn execute(cli: Cli) -> Result<u8> {
                 human::worktrees(&mut output, &session)
             }
         }
-        Action::Run { .. } | Action::Gc { .. } => unreachable!(),
+        Action::Run { .. } | Action::Gc { .. } | Action::Status => unreachable!(),
     }
     .map(|()| 0)
     .map_err(output_error)
@@ -237,6 +255,7 @@ fn report_error(json: bool, error: &Error) -> ExitCode {
     ExitCode::from(match error.code {
         ErrorCode::InvalidArguments | ErrorCode::InvalidConfig | ErrorCode::InvalidPath => 2,
         ErrorCode::Cancelled => 130,
+        ErrorCode::ResourceDeferred => 75,
         _ => 1,
     })
 }
