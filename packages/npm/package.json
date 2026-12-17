@@ -1,0 +1,6 @@
+{
+  "description": "AgentFlow native executable for local development workflows",
+  "license": "MIT",
+  "bin": { "agentflow": "bin/agentflow" },
+  "files": ["bin/agentflow", "LICENSE"]
+}
