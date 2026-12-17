@@ -20,7 +20,7 @@ pub struct Storage {
     pub workspace_usage: Observation<WorkspaceUsage>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, serde::Deserialize, Serialize)]
 pub struct Filesystem {
     pub capacity_bytes: u64,
     pub available_bytes: u64,
@@ -74,7 +74,7 @@ fn filesystem(path: &Path) -> Observation<Filesystem> {
     )
 }
 
-fn fs_measurement(path: &Path) -> Option<Filesystem> {
+pub(crate) fn fs_measurement(path: &Path) -> Option<Filesystem> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: statvfs receives a NUL-terminated path and writable output storage.
     let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -95,7 +95,7 @@ fn fs_measurement(path: &Path) -> Option<Filesystem> {
     })
 }
 
-fn walk(path: &Path, deadline: Duration) -> Result<WorkspaceUsage, &'static str> {
+pub(crate) fn walk(path: &Path, deadline: Duration) -> Result<WorkspaceUsage, &'static str> {
     const READ_ERROR: &str = "An entry could not be inspected during the bounded workspace scan.";
     const SIZE_ERROR: &str = "Workspace allocation counters exceeded the supported range.";
     let device = fs::symlink_metadata(path).map_err(|_| READ_ERROR)?.dev();

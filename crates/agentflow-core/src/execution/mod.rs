@@ -1,8 +1,10 @@
 mod docker;
+mod monitor;
 mod registry;
 mod snapshot;
 
 use std::{
+    collections::HashSet,
     path::Path,
     time::{Duration, Instant},
 };
@@ -13,12 +15,13 @@ use uuid::Uuid;
 use crate::{
     config::{Config, ExecutionNetwork, ExecutionPolicy},
     error::{Error, ErrorCode, Result},
+    resources::{Budget, Level, Report, Reservation, deferred},
 };
 
 use self::{
     docker::{ContainerPlan, Docker},
     registry::Registry,
-    snapshot::Source,
+    snapshot::Payload,
 };
 
 #[derive(Debug, Serialize)]
@@ -32,6 +35,7 @@ pub struct RunReport {
     pub base_image_id: String,
     pub output_image_id: Option<String>,
     pub limits: ExecutionPolicy,
+    pub reservation: Reservation,
     pub build: Evidence,
     pub test: Evidence,
     pub failure: Option<Error>,
@@ -122,6 +126,7 @@ pub struct CleanupEntry {
     pub role: String,
     pub resource_id: Option<String>,
     pub action: &'static str,
+    pub stopped: bool,
 }
 
 pub struct RunRequest<'a> {
@@ -130,6 +135,26 @@ pub struct RunRequest<'a> {
     pub base_image: &'a str,
     pub build_script: &'a str,
     pub test_script: &'a str,
+    pub priority: u8,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResourceStatus {
+    pub schema_version: u32,
+    pub reserved: Budget,
+    pub unknown_reservations: u32,
+    pub engines: Vec<EngineStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EngineStatus {
+    pub engine_id: String,
+    pub sample_age_ms: u64,
+    pub report: Report,
+}
+
+pub fn status(config: &Config) -> Result<ResourceStatus> {
+    Registry::open(config.execution.state_dir.as_deref(), false)?.status()
 }
 
 #[derive(Debug)]
@@ -161,6 +186,13 @@ impl RunIdentity {
 
 pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> {
     config.execution.validate()?;
+    config.validate_resources()?;
+    if request.priority > 100 {
+        return Err(Error::new(
+            ErrorCode::InvalidArguments,
+            "Priority must be between 0 and 100.",
+        ));
+    }
     let scripts = [request.build_script, request.test_script];
     if scripts.iter().any(|script| {
         !snapshot::safe_path(Path::new(script)) || script.contains(['\n', '\r', '\0'])
@@ -173,14 +205,7 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
     let docker = Docker::connect(config).await?;
     docker.validate_limits(&config.execution)?;
     docker.base(request.base_image).await?;
-    let source = snapshot::prepare(
-        request.manifest,
-        request.worker,
-        scripts,
-        config.git_timeout(),
-        u64::from(config.execution.snapshot_mib) * 1024 * 1024,
-    )
-    .await?;
+    let source = snapshot::inspect(request.manifest, request.worker, config.git_timeout()).await?;
 
     let state = registry::state_path(config.execution.state_dir.as_deref())?;
     if state.starts_with(&source.session.repository)
@@ -197,22 +222,43 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
         ));
     }
     let mut registry = Registry::open(Some(&state), true)?;
-    for (run, resource) in registry.live_container_candidates(&docker.engine.id)? {
-        if let Some(object) = docker.inspect_optional(&resource).await? {
-            let (record, _) = registry.lookup(run)?;
-            object.owned(&record, &resource)?;
-            if !object.inactive()? {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "A previous run still owns an active container on this Engine.",
-                ));
-            }
+    let _domain = registry.host_domain().await?;
+    let mut monitor = monitor::Monitor::new(config, &docker, &state, &source.workspace);
+    let sample = monitor.sample(&registry).await?;
+    let initial = registry.observe(&docker.engine.id, sample, config)?;
+    if initial.pressure.level() == Level::Critical {
+        monitor.enforce_victim(&registry).await?;
+    }
+    if initial.pressure.storage >= Level::Pressure && config.storage.auto_cleanup {
+        monitor.sweep(&mut registry).await?;
+    }
+    let running: HashSet<_> = docker.running_managed().await?.into_iter().collect();
+    let candidates = registry.live_container_candidates(&docker.engine.id)?;
+    let known: HashSet<_> = candidates
+        .iter()
+        .filter_map(|(_, resource)| resource.id.clone())
+        .collect();
+    if !running.is_subset(&known) {
+        return Err(deferred(
+            "An active AgentFlow container is outside this registry. Reconcile its owning run before starting work.",
+        ));
+    }
+    for (run, resource) in candidates
+        .iter()
+        .filter(|(_, resource)| resource.id.as_ref().is_some_and(|id| running.contains(id)))
+    {
+        if let Some(object) = docker.inspect_optional(resource).await? {
+            object.owned(&registry.lookup(*run)?.0, resource)?;
         }
     }
+    let id = Uuid::new_v4();
+    let _lease = registry.lease(id)?;
+    let mut supervisor = Registry::open(Some(&state), false)?;
+    let reservation = Reservation::new(config, request.priority);
     let identity = registry.register(
         &source,
         RunIdentity {
-            run: Uuid::new_v4().to_string(),
+            run: id.to_string(),
             engine: docker.engine.id.clone(),
             project: String::new(),
             session: source.session.session_id.to_string(),
@@ -222,7 +268,9 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
             build_script: request.build_script.to_owned(),
             test_script: request.test_script.to_owned(),
         },
-        &config.execution,
+        config,
+        reservation,
+        &initial,
     )?;
     let mut report = RunReport {
         schema_version: 1,
@@ -230,10 +278,11 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
         engine_version: docker.engine.server_version.clone(),
         engine_architecture: docker.engine.architecture.clone(),
         source_commit: source.revision.clone(),
-        snapshot_sha256: source.digest.clone(),
+        snapshot_sha256: String::new(),
         base_image_id: identity.base_image.clone(),
         output_image_id: None,
         limits: config.execution.clone(),
+        reservation,
         build: Evidence::pending(),
         test: Evidence::pending(),
         failure: None,
@@ -252,8 +301,16 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
         } else {
             Error::new(ErrorCode::Io, "Could not install the managed execution interrupt handler.")
         }),
-        result = runtime.execute(source, &mut report) => result,
+        result = monitor.supervise(&mut supervisor, &identity, initial) => result,
+        result = async {
+            let payload = snapshot::prepare(&source, scripts, config.git_timeout(),
+                u64::from(config.execution.snapshot_mib) * 1024 * 1024).await?;
+            registry.set_snapshot(&identity, &payload.digest)?;
+            report.snapshot_sha256.clone_from(&payload.digest);
+            runtime.execute(payload, &mut report).await
+        } => result,
     };
+    let result = result.and_then(|()| monitor::check_cancel(&registry, &identity));
     if let Err(error) = result {
         let evidence = if report.output_image_id.is_some() {
             &mut report.test
@@ -270,11 +327,12 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
         registry.evidence(&identity, "test", &report.test)?;
         registry.finish(
             &identity,
-            if report
-                .failure
-                .as_ref()
-                .is_some_and(|error| error.code == ErrorCode::Cancelled)
-            {
+            if report.failure.as_ref().is_some_and(|error| {
+                matches!(
+                    error.code,
+                    ErrorCode::Cancelled | ErrorCode::ResourcePressure
+                )
+            }) {
                 "interrupted"
             } else {
                 "finished"
@@ -298,6 +356,9 @@ pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> 
             report.failure.get_or_insert(error);
         }
     }
+    if let Err(error) = registry.release(&identity) {
+        report.failure.get_or_insert(error);
+    }
     Ok(report)
 }
 
@@ -309,7 +370,7 @@ struct Runtime<'a> {
 }
 
 impl Runtime<'_> {
-    async fn execute(&self, source: Source, report: &mut RunReport) -> Result<()> {
+    async fn execute(&self, source: Payload, report: &mut RunReport) -> Result<()> {
         let network = match self.policy.network {
             ExecutionNetwork::None => "none".to_owned(),
             ExecutionNetwork::Internal => {
@@ -342,6 +403,7 @@ impl Runtime<'_> {
             return Ok(());
         }
 
+        monitor::check_cancel(self.registry, self.run)?;
         let mut image = self.registry.plan(self.run, "image", "image")?;
         let id = self
             .docker
@@ -391,6 +453,11 @@ impl Runtime<'_> {
         network: &str,
         read_only: bool,
     ) -> Result<String> {
+        monitor::check_cancel(self.registry, self.run)?;
+        let mut effective = self.policy.clone();
+        if let Some(report) = self.registry.latest(&self.run.engine)? {
+            effective.cpu_millis = monitor::cpu_quota(report.state, self.policy.cpu_millis);
+        }
         let mut resource = self.registry.plan(self.run, role, "container")?;
         let mut plan = ContainerPlan {
             run: self.run,
@@ -398,7 +465,7 @@ impl Runtime<'_> {
             image,
             directory,
             script,
-            policy: self.policy,
+            policy: &effective,
             network,
             read_only,
         };
@@ -410,7 +477,7 @@ impl Runtime<'_> {
             image,
             directory,
             script,
-            policy: self.policy,
+            policy: &effective,
             network,
             read_only,
         };
@@ -421,6 +488,7 @@ impl Runtime<'_> {
     }
 
     async fn validate(&self, id: &str, evidence: &mut Evidence) -> Result<()> {
+        monitor::check_cancel(self.registry, self.run)?;
         let started = Instant::now();
         let exit = self
             .docker
@@ -428,6 +496,7 @@ impl Runtime<'_> {
             .await;
         evidence.elapsed_ms = Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
         let exit = exit?;
+        monitor::check_cancel(self.registry, self.run)?;
         let observed = self.docker.inspect("container", id).await?;
         let state = observed.container_state()?;
         if state.running || state.exit_code != exit {
@@ -449,13 +518,15 @@ impl Runtime<'_> {
 fn failure_status(error: &Error) -> Status {
     match error.code {
         ErrorCode::Timeout => Status::TimedOut,
-        ErrorCode::Cancelled => Status::Cancelled,
+        ErrorCode::Cancelled | ErrorCode::ResourcePressure => Status::Cancelled,
         _ => Status::Unavailable,
     }
 }
 
 pub async fn gc(config: &Config, run_id: Uuid, apply: bool) -> Result<CleanupReport> {
     let mut registry = Registry::open(config.execution.state_dir.as_deref(), false)?;
+    let _domain = registry.host_domain().await?;
+    let _lease = registry.lease(run_id)?;
     let (run, state) = registry.lookup(run_id)?;
     let docker = Docker::connect(config).await?;
     if run.engine != docker.engine.id {
@@ -467,6 +538,9 @@ pub async fn gc(config: &Config, run_id: Uuid, apply: bool) -> Result<CleanupRep
         registry.finish(&run, "interrupted")?;
     }
     let entries = cleanup_resources(&docker, &mut registry, &run, apply, false).await?;
+    if apply {
+        registry.release(&run)?;
+    }
     Ok(CleanupReport {
         schema_version: 1,
         run_id: run.run,
@@ -489,6 +563,7 @@ async fn cleanup_resources(
     }
     let mut entries = Vec::new();
     for mut resource in registry.resources(run)? {
+        let mut stopped = false;
         let action = match docker.inspect_optional(&resource).await {
             Ok(Some(mut object)) if object.owned(run, &resource).is_ok() => {
                 if apply && resource.id.is_none() {
@@ -504,6 +579,11 @@ async fn cleanup_resources(
                         .is_ok()
                     && let Ok(updated) = docker.inspect("container", &object.id).await
                 {
+                    if updated.owned(run, &resource).is_ok() && updated.inactive().unwrap_or(false)
+                    {
+                        registry.cleanup(run, &resource, "stopped", false)?;
+                        stopped = true;
+                    }
                     object = updated;
                 }
                 if object.owned(run, &resource).is_err() || object.removable(&resource).is_err() {
@@ -539,6 +619,7 @@ async fn cleanup_resources(
             role: resource.role,
             resource_id: resource.id,
             action,
+            stopped,
         });
     }
     Ok(entries)

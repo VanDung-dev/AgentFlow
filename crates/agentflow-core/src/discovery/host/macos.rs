@@ -95,6 +95,7 @@ pub(super) fn memory() -> Memory {
             level: level.to_owned(),
         })
     });
+    let pages = memory_pages();
     Memory {
         total_bytes: observed(
             sysctl_number("hw.memsize"),
@@ -104,8 +105,12 @@ pub(super) fn memory() -> Memory {
             "macOS has no equivalent to Linux MemAvailable in this adapter.",
         ),
         free_bytes: observed(
-            free_memory(),
+            pages.map(|(free, _)| free),
             "Mach VM free-page counters could not be queried.",
+        ),
+        reclaimable_estimate_bytes: observed(
+            pages.map(|(_, estimate)| estimate),
+            "Mach VM free and inactive page counters could not be queried.",
         ),
         swap_used_bytes: observed(swap, "Swap usage was not exposed by sysctl."),
         pressure: observed(
@@ -115,7 +120,7 @@ pub(super) fn memory() -> Memory {
     }
 }
 
-fn free_memory() -> Option<u64> {
+fn memory_pages() -> Option<(u64, u64)> {
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: zero is valid for the integer fields of vm_statistics64. Older kernels
     // can return shorter structures and free_count is the first field.
@@ -131,14 +136,15 @@ fn free_memory() -> Option<u64> {
         mach_port_deallocate(mach_task_self(), host);
         result
     };
-    if result != libc::KERN_SUCCESS || count < 1 {
+    if result != libc::KERN_SUCCESS || count < 3 {
         return None;
     }
     // SAFETY: sysconf requires no pointers and has no side effects for this selector.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    u64::try_from(page_size)
-        .ok()?
-        .checked_mul(u64::from(stats.free_count))
+    let page_size = u64::try_from(page_size).ok()?;
+    let free = page_size.checked_mul(u64::from(stats.free_count))?;
+    let inactive = page_size.checked_mul(u64::from(stats.inactive_count))?;
+    Some((free, free.checked_add(inactive)?))
 }
 
 fn sysctl_number<T: Copy>(name: &str) -> Option<T> {

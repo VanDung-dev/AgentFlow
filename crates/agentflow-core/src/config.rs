@@ -17,6 +17,74 @@ pub struct Config {
     pub docker: DockerPolicy,
     pub git: GitPolicy,
     pub execution: ExecutionPolicy,
+    pub resources: ResourcePolicy,
+    pub storage: StoragePolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResourcePolicy {
+    pub monitor_interval_seconds: u64,
+    pub report_interval_seconds: u64,
+    pub cooldown_seconds: u64,
+    pub max_workloads: u32,
+    pub cpu_budget_millis: Option<u32>,
+    pub memory_budget_mib: Option<u32>,
+    pub host_reserve_percent: u32,
+    pub engine_reserve_percent: u32,
+    pub cpu_soft_percent: u32,
+    pub cpu_throttle_percent: u32,
+    pub cpu_critical_percent: u32,
+    pub memory_soft_percent: u32,
+    pub memory_throttle_percent: u32,
+    pub memory_critical_percent: u32,
+}
+
+impl Default for ResourcePolicy {
+    fn default() -> Self {
+        Self {
+            monitor_interval_seconds: 3,
+            report_interval_seconds: 60,
+            cooldown_seconds: 12,
+            max_workloads: 4,
+            cpu_budget_millis: None,
+            memory_budget_mib: None,
+            host_reserve_percent: 25,
+            engine_reserve_percent: 25,
+            cpu_soft_percent: 80,
+            cpu_throttle_percent: 90,
+            cpu_critical_percent: 97,
+            memory_soft_percent: 20,
+            memory_throttle_percent: 12,
+            memory_critical_percent: 6,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StoragePolicy {
+    pub soft_limit_percent: u32,
+    pub hard_limit_percent: u32,
+    pub minimum_free_space_gb: u32,
+    pub estimated_workload_mib: u32,
+    pub docker_budget_gb: Option<u32>,
+    pub docker_backing_path: Option<PathBuf>,
+    pub auto_cleanup: bool,
+}
+
+impl Default for StoragePolicy {
+    fn default() -> Self {
+        Self {
+            soft_limit_percent: 80,
+            hard_limit_percent: 90,
+            minimum_free_space_gb: 20,
+            estimated_workload_mib: 1024,
+            docker_budget_gb: None,
+            docker_backing_path: None,
+            auto_cleanup: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -195,7 +263,45 @@ impl Config {
             ));
         }
         config.execution.validate()?;
+        config.validate_resources()?;
         Ok(config)
+    }
+
+    pub(crate) fn validate_resources(&self) -> Result<()> {
+        let r = &self.resources;
+        let s = &self.storage;
+        if !(1..=60).contains(&r.monitor_interval_seconds)
+            || !(r.monitor_interval_seconds..=600).contains(&r.report_interval_seconds)
+            || !(r.monitor_interval_seconds..=600).contains(&r.cooldown_seconds)
+            || !(1..=32).contains(&r.max_workloads)
+            || r.cpu_budget_millis
+                .is_some_and(|v| !(50..=1_000_000).contains(&v))
+            || r.memory_budget_mib
+                .is_some_and(|v| !(64..=4_000_000).contains(&v))
+            || !(10..=90).contains(&r.host_reserve_percent)
+            || !(10..=90).contains(&r.engine_reserve_percent)
+            || !(10..r.cpu_throttle_percent).contains(&r.cpu_soft_percent)
+            || r.cpu_throttle_percent >= r.cpu_critical_percent
+            || r.cpu_critical_percent > 100
+            || !(1..r.memory_throttle_percent).contains(&r.memory_critical_percent)
+            || r.memory_throttle_percent >= r.memory_soft_percent
+            || r.memory_soft_percent > 90
+            || !(1..s.hard_limit_percent).contains(&s.soft_limit_percent)
+            || s.hard_limit_percent > 99
+            || !(1..=100_000).contains(&s.minimum_free_space_gb)
+            || !(16..=10_000_000).contains(&s.estimated_workload_mib)
+            || s.docker_budget_gb
+                .is_some_and(|v| !(1..=100_000).contains(&v))
+            || s.docker_backing_path
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "Invalid resource intervals, budgets, or pressure thresholds.",
+            ));
+        }
+        Ok(())
     }
 
     pub fn probe_timeout(&self) -> Duration {

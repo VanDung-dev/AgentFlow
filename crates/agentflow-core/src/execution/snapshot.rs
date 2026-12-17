@@ -22,6 +22,9 @@ pub(super) struct Source {
     pub workspace: PathBuf,
     pub branch: String,
     pub revision: String,
+}
+
+pub(super) struct Payload {
     pub digest: String,
     pub directory: String,
     pub test_script_path: String,
@@ -29,12 +32,10 @@ pub(super) struct Source {
     pub tar: File,
 }
 
-pub(super) async fn prepare(
+pub(super) async fn inspect(
     manifest: &Path,
     worker: &str,
-    script_paths: [&str; 2],
     git_timeout: Duration,
-    limit: u64,
 ) -> Result<Source> {
     let path = manifest
         .canonicalize()
@@ -115,16 +116,27 @@ pub(super) async fn prepare(
             "Source snapshots containing Git submodules are unsupported.",
         ));
     }
-    let raw = git.archive(&revision, limit).await?;
-    let directory = format!("af-src-{}", uuid::Uuid::new_v4().simple());
-    let test_script_path = format!("/{directory}-test.sh");
-    let (tar, digest, test_script_digest) =
-        package(raw, &directory, &test_script_path, script_paths, limit)?;
     Ok(Source {
         session,
         workspace,
         branch,
         revision,
+    })
+}
+
+pub(super) async fn prepare(
+    source: &Source,
+    script_paths: [&str; 2],
+    git_timeout: Duration,
+    limit: u64,
+) -> Result<Payload> {
+    let git = Git::new(&source.workspace, git_timeout)?;
+    let raw = git.archive(&source.revision, limit).await?;
+    let directory = format!("af-src-{}", uuid::Uuid::new_v4().simple());
+    let test_script_path = format!("/{directory}-test.sh");
+    let (tar, digest, test_script_digest) =
+        package(raw, &directory, &test_script_path, script_paths, limit)?;
+    Ok(Payload {
         digest,
         directory,
         test_script_path,

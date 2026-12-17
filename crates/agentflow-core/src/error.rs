@@ -26,6 +26,8 @@ pub enum ErrorCode {
     Busy,
     InvalidWorkspace,
     UnsafeResource,
+    ResourceDeferred,
+    ResourcePressure,
 }
 
 #[derive(Debug, Serialize)]

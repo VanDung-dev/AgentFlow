@@ -43,6 +43,7 @@ pub struct Memory {
     pub total_bytes: Observation<u64>,
     pub available_bytes: Observation<u64>,
     pub free_bytes: Observation<u64>,
+    pub reclaimable_estimate_bytes: Observation<u64>,
     pub swap_used_bytes: Observation<u64>,
     pub pressure: Observation<Pressure>,
 }

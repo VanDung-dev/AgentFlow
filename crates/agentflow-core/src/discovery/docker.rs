@@ -260,7 +260,7 @@ fn parse_buildkit(data: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_disk_usage(data: &[u8]) -> Option<Vec<DiskUsage>> {
+pub(crate) fn parse_disk_usage(data: &[u8]) -> Option<Vec<DiskUsage>> {
     let usage: Vec<DiskUsage> = std::str::from_utf8(data)
         .ok()?
         .lines()

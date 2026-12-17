@@ -5,9 +5,10 @@ use tokio::process::Command;
 
 use crate::{
     config::{Config, ExecutionPolicy, TestFilesystem},
-    discovery::docker::DockerCli,
+    discovery::docker::{DockerCli, parse_disk_usage},
     error::{Error, ErrorCode, Result},
     process,
+    resources::{StorageRow, docker_bytes},
 };
 
 use super::{RunIdentity, registry::Resource};
@@ -29,8 +30,8 @@ pub(super) struct Engine {
     os_type: String,
     pub architecture: String,
     #[serde(rename = "NCPU")]
-    cpus: u64,
-    mem_total: u64,
+    pub cpus: u64,
+    pub mem_total: u64,
     memory_limit: bool,
     swap_limit: bool,
     cpu_cfs_period: bool,
@@ -207,6 +208,93 @@ impl Docker {
 
     pub async fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
         self.call(args, self.deadline, None).await
+    }
+
+    pub async fn storage_accounting(&self) -> Option<Vec<StorageRow>> {
+        let data = self
+            .call(
+                &["system", "df", "--format", "json"],
+                self.deadline.min(Duration::from_secs(2)),
+                None,
+            )
+            .await
+            .ok()?;
+        Some(
+            parse_disk_usage(&data)?
+                .into_iter()
+                .map(|row| StorageRow {
+                    category: row.resource_type,
+                    approximate_bytes: docker_bytes(&row.size),
+                    reclaimable: row.reclaimable,
+                })
+                .collect(),
+        )
+    }
+
+    pub async fn container_load(&self) -> Option<(u64, u64)> {
+        #[derive(Deserialize)]
+        struct Row {
+            #[serde(rename = "CPUPerc")]
+            cpu: String,
+            #[serde(rename = "MemUsage")]
+            memory: String,
+        }
+        let data = self
+            .call(
+                &["container", "stats", "--no-stream", "--format", "json"],
+                self.deadline.min(Duration::from_secs(2)),
+                None,
+            )
+            .await
+            .ok()?;
+        let data = std::str::from_utf8(&data).ok()?;
+        data.lines()
+            .filter(|line| !line.trim().is_empty())
+            .try_fold((0_u64, 0_u64), |(cpu, mem), line| {
+                let row: Row = serde_json::from_str(line).ok()?;
+                let percent = row.cpu.strip_suffix('%')?.parse::<f64>().ok()?;
+                if !(0.0..100_000_000.0).contains(&percent) {
+                    return None;
+                }
+                let used_memory = docker_bytes(row.memory.split_once('/')?.0.trim())?;
+                Some((
+                    cpu.checked_add((percent * 10.0).ceil() as u64)?,
+                    mem.checked_add(used_memory)?,
+                ))
+            })
+    }
+
+    pub async fn running_managed(&self) -> Result<Vec<String>> {
+        let bytes = self
+            .run(&[
+                "container",
+                "ls",
+                "--no-trunc",
+                "--filter",
+                "label=io.agentflow.managed=true",
+                "--format",
+                "{{.ID}}",
+            ])
+            .await?;
+        let rows = std::str::from_utf8(&bytes)
+            .map_err(|_| unsafe_resource("Invalid running container inventory."))?;
+        rows.lines()
+            .map(|id| {
+                if valid_id("container", id) {
+                    Ok(id.to_owned())
+                } else {
+                    Err(unsafe_resource(
+                        "Invalid ID in running container inventory.",
+                    ))
+                }
+            })
+            .collect()
+    }
+
+    pub async fn update_cpu(&self, id: &str, milli: u32) -> Result<()> {
+        let flag = format!("--cpus={}.{:03}", milli / 1000, milli % 1000);
+        self.run(&["container", "update", &flag, "--", id]).await?;
+        Ok(())
     }
 
     async fn call(
@@ -500,6 +588,12 @@ impl Object {
     pub fn inactive(&self) -> Result<bool> {
         let state = self.container_state()?;
         Ok(!state.running && matches!(state.status.as_str(), "created" | "exited" | "dead"))
+    }
+
+    pub fn cpu_millis(&self) -> Option<u64> {
+        self.host_config
+            .as_ref()
+            .map(|config| config.nano_cpus / 1_000_000)
     }
 
     pub fn internal_network(&self) -> Result<()> {

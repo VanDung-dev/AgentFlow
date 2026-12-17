@@ -101,6 +101,9 @@ pub(super) fn memory() -> Memory {
         total_bytes: observed(bytes("MemTotal"), "MemTotal is unavailable."),
         available_bytes: observed(bytes("MemAvailable"), "MemAvailable is unavailable."),
         free_bytes: observed(bytes("MemFree"), "MemFree is unavailable."),
+        reclaimable_estimate_bytes: Observation::unsupported(
+            "Linux provides MemAvailable directly.",
+        ),
         swap_used_bytes: observed(
             bytes("SwapTotal")
                 .zip(bytes("SwapFree"))

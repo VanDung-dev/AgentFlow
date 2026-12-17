@@ -1,6 +1,6 @@
 pub(crate) mod docker;
-mod host;
-mod storage;
+pub(crate) mod host;
+pub(crate) mod storage;
 
 use std::path::Path;
 
