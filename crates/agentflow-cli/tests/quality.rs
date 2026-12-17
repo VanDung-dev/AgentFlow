@@ -360,7 +360,21 @@ fn verified_integration_requires_current_signed_gates_and_rebuilds_after_conflic
     assert_eq!(conflict["state"], "conflicted");
     let id = conflict["id"].as_str().unwrap();
     let merged_path = Path::new(conflict["worktree"].as_str().unwrap());
-    assert!(!git(merged_path, &["ls-files", "--unmerged"]).is_empty());
+    let unresolved = git(merged_path, &["ls-files", "--unmerged"]);
+    assert!(!unresolved.is_empty());
+    let recovery = json(fixture.cli().args(["recover", "--apply"]), 1);
+    assert_eq!(recovery["integrations"][0]["id"], id);
+    assert_eq!(recovery["integrations"][0]["state"], "conflicted");
+    assert!(
+        recovery["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| {
+                session["id"] == id && session["workspaces"][0]["state"] == "conflicted"
+            })
+    );
+    assert_eq!(git(merged_path, &["ls-files", "--unmerged"]), unresolved);
     error(
         fixture.quality("check").args(["--subject", id]),
         "gate_blocked",

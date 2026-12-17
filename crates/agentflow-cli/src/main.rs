@@ -11,7 +11,7 @@ use agentflow_core::{
     config::Config,
     discovery,
     error::{Error, ErrorCode, Result},
-    execution, orchestration, provider, worktree,
+    execution, orchestration, provider, recovery, worktree,
 };
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
@@ -87,6 +87,15 @@ enum Action {
     Gc {
         #[arg(long)]
         run: uuid::Uuid,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Inspect interrupted operations or apply verified recovery actions.
+    Recover {
+        /// Include a worktree session even if it has never used the registry.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Reconcile the registry and clean eligible Docker objects according to policy.
         #[arg(long)]
         apply: bool,
     },
@@ -193,6 +202,17 @@ async fn main() -> ExitCode {
 async fn execute(cli: Cli) -> Result<u8> {
     let config = Config::load(cli.config.as_deref())?;
     match &cli.command {
+        Action::Recover { manifest, apply } => {
+            let result = recovery::run(&config, manifest.as_deref(), *apply).await?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                write_json(&mut out, &result)
+            } else {
+                human::recovery(&mut out, &result)
+            }
+            .map_err(output_error)?;
+            return Ok(result.exit_code());
+        }
         Action::Quality(options) => return cli_quality::execute(&config, options, cli.json).await,
         Action::Integrate(options) => {
             return cli_quality::integrate(&config, options, cli.json).await;

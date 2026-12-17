@@ -5,6 +5,93 @@ use std::{
 
 use agentflow_core::{discovery::Report, observation::Observation, worktree::Session};
 
+pub fn recovery(out: &mut impl Write, report: &agentflow_core::recovery::Report) -> io::Result<()> {
+    writeln!(
+        out,
+        "Recovery {}",
+        if report.applied { "applied" } else { "preview" }
+    )?;
+    if let Some(engine) = &report.docker.engine {
+        writeln!(out, "Docker Engine {engine}")?;
+    }
+    if let Some(error) = &report.docker.error {
+        writeln!(out, "Docker inventory: {error}")?;
+    }
+    for run in &report.docker.runs {
+        writeln!(out, "  Run {} {}", run.id, run.state)?;
+        for entry in &run.resources {
+            writeln!(
+                out,
+                "    {} {}{}",
+                entry.role,
+                entry.action,
+                if entry.stopped { " (stopped)" } else { "" }
+            )?;
+        }
+    }
+    for orphan in &report.docker.unclaimed {
+        writeln!(
+            out,
+            "  Unclaimed {} {} preserved",
+            orphan.kind, orphan.reference
+        )?;
+    }
+    for session in &report.worktrees {
+        writeln!(out, "Session {} {:?}", session.id, session.manifest)?;
+        if let Some(error) = &session.error {
+            writeln!(out, "  {error}")?;
+        }
+        for workspace in &session.workspaces {
+            writeln!(
+                out,
+                "  {} {} {:?}{}",
+                workspace.worker,
+                workspace.state,
+                workspace.path,
+                if workspace.manifest_reconciled {
+                    " (manifest reconciled)"
+                } else {
+                    ""
+                }
+            )?;
+        }
+    }
+    for coordinator in &report.orchestration {
+        writeln!(
+            out,
+            "Coordinator {} {} {:?}",
+            coordinator.session,
+            if coordinator.active {
+                "active lease"
+            } else {
+                "interrupted tasks"
+            },
+            coordinator.interrupted_tasks
+        )?;
+    }
+    for assessment in &report.quality {
+        writeln!(
+            out,
+            "Assessment {} for {} {}",
+            assessment.id,
+            assessment.subject,
+            if assessment.active {
+                "active lease"
+            } else {
+                "interrupted"
+            }
+        )?;
+    }
+    for candidate in &report.integrations {
+        writeln!(
+            out,
+            "Integration {} {} at {} (next input {})",
+            candidate.id, candidate.state, candidate.revision, candidate.next_member
+        )?;
+    }
+    Ok(())
+}
+
 pub fn orchestration(
     out: &mut impl Write,
     report: &agentflow_core::orchestration::SessionStatus,
