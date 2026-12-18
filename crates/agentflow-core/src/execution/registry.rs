@@ -1051,6 +1051,70 @@ mod tests {
     }
 
     #[test]
+    fn failed_cleanup_audit_rolls_back_resource_state_and_holds_reservation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let source = source();
+        let config = Config::default();
+        let mut registry = Registry::open(Some(&state), true).unwrap();
+        let report = registry
+            .observe("test-engine", healthy(now_ms()), &config)
+            .unwrap();
+        let run = registry
+            .register(
+                &source,
+                identity(&source, 0),
+                &config,
+                Reservation::new(&config, 50),
+                &report,
+            )
+            .unwrap();
+        let mut resource = registry.plan(&run, "build", "container").unwrap();
+        registry
+            .capture(&run, &mut resource, "a".repeat(64))
+            .unwrap();
+        registry.finish(&run, "interrupted").unwrap();
+        registry
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER reject_audit BEFORE INSERT ON cleanup
+             BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END;",
+            )
+            .unwrap();
+
+        let failure = registry
+            .cleanup(&run, &resource, "removed", true)
+            .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Registry);
+        drop(registry);
+
+        let mut registry = Registry::open(Some(&state), false).unwrap();
+        let pending = registry.resources(&run).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, resource.id);
+        registry.release(&run).unwrap();
+        assert_eq!(registry.status().unwrap().reserved.workloads, 1);
+        registry
+            .connection()
+            .execute_batch("DROP TRIGGER reject_audit")
+            .unwrap();
+
+        registry.cleanup(&run, &resource, "absent", true).unwrap();
+        registry.release(&run).unwrap();
+        assert!(registry.resources(&run).unwrap().is_empty());
+        assert_eq!(registry.status().unwrap().reserved.workloads, 0);
+        let audit: String = registry
+            .connection()
+            .query_row(
+                "SELECT action FROM cleanup WHERE run=?1 AND role='build'",
+                [&run.run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit, "absent");
+    }
+
+    #[test]
     fn live_run_lease_excludes_cleanup_and_migrates_legacy_registry() {
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
