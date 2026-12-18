@@ -161,27 +161,46 @@ impl Fixture {
     }
 
     fn sign(&self, subject: &str, kind: &str, signer: &str, protected: bool) -> (PathBuf, PathBuf) {
+        self.sign_decision(subject, kind, signer, true, protected)
+    }
+
+    fn sign_decision(
+        &self,
+        subject: &str,
+        kind: &str,
+        signer: &str,
+        approve: bool,
+        protected: bool,
+    ) -> (PathBuf, PathBuf) {
         let mut cli = self.quality("statement");
         cli.args(["--subject", subject, "--kind", kind, "--signer", signer]);
+        if !approve {
+            cli.arg("--reject");
+        }
         if protected {
             cli.arg("--approve-protected-changes");
         }
         let statement = output(&mut cli, 0).stdout;
         let path = self.root.join(format!("{subject}-{kind}.json"));
+        fs::write(&path, statement).unwrap();
+        let signature = self.signature(&path, signer, "agentflow-quality-v1");
+        (path, signature)
+    }
+
+    fn signature(&self, path: &Path, signer: &str, namespace: &str) -> PathBuf {
         let signature = path.with_extension("json.sig");
         if signature.exists() {
             fs::remove_file(&signature).unwrap();
         }
-        fs::write(&path, statement).unwrap();
         output(
             Command::new("ssh-keygen")
                 .args(["-Y", "sign", "-f"])
                 .arg(self.root.join(signer))
-                .args(["-n", "agentflow-quality-v1"])
-                .arg(&path),
+                .args(["-n", namespace])
+                .arg(path),
             0,
         );
-        (path, signature)
+        signature
     }
 
     fn record(&self, statement: &Path, signature: &Path) -> Command {
@@ -299,10 +318,24 @@ fn verified_integration_requires_current_signed_gates_and_rebuilds_after_conflic
         "invalid_attestation",
     );
     let (old_review, old_proof) = fixture.sign("worker-01", "review", "reviewer", true);
-    let false_signature = fixture.root.join("wrong.sig");
-    fs::write(&false_signature, "not an SSH signature\n").unwrap();
+    for (name, signer, namespace) in [
+        ("wrong-key.json", "approver", "agentflow-quality-v1"),
+        ("wrong-namespace.json", "reviewer", "agentflow-fixture"),
+    ] {
+        let copy = fixture.root.join(name);
+        fs::copy(&old_review, &copy).unwrap();
+        let proof = fixture.signature(&copy, signer, namespace);
+        error(
+            &mut fixture.record(&old_review, &proof),
+            "invalid_attestation",
+        );
+    }
+    let changed = fixture.root.join("changed-bytes.json");
+    let mut bytes = fs::read(&old_review).unwrap();
+    bytes.push(b' ');
+    fs::write(&changed, bytes).unwrap();
     error(
-        &mut fixture.record(&old_review, &false_signature),
+        &mut fixture.record(&changed, &old_proof),
         "invalid_attestation",
     );
     assert_eq!(
@@ -483,5 +516,14 @@ fn verified_integration_requires_current_signed_gates_and_rebuilds_after_conflic
     assert_eq!(
         fs::read_to_string(fixture.repo.join("baseline.txt")).unwrap(),
         "baseline\n"
+    );
+
+    let (rejection, signature) = fixture.sign_decision(id, "approval", "approver", false, false);
+    let veto = json(&mut fixture.record(&rejection, &signature), 0);
+    assert_eq!(gate(&veto, "final_approval")["status"], "failed");
+    assert_eq!(veto["eligible"], false);
+    error(
+        fixture.integration("proposal").args(["--candidate", id]),
+        "gate_blocked",
     );
 }

@@ -101,6 +101,14 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
         ("outside", "worker-04", "outside.txt", "", 10),
         ("blocked", "worker-05", "blocked.txt", "'outside'", 0),
         ("cancel-me", "worker-06", "cancelled.txt", "", 15),
+        ("exhausted", "worker-07", "exhausted.txt", "", 20),
+        (
+            "blocked-by-retries",
+            "worker-08",
+            "unstarted.txt",
+            "'exhausted'",
+            0,
+        ),
     ];
     for (id, worker, file, deps, priority) in definitions {
         fs::write(repo.join(file), "original\n").unwrap();
@@ -127,16 +135,19 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
         cli()
             .arg("--repo")
             .arg(&repo)
-            .args(["worktree", "create", "--count", "6", "--root"])
+            .args(["worktree", "create", "--count", "8", "--root"])
             .arg(&workers),
         0,
     );
     let manifest = session["manifest"].as_str().unwrap();
     let id = session["session_id"].as_str().unwrap();
 
+    let rendezvous = root.join("parallel-provider-ready");
+    command(Command::new("mkfifo").arg(&rendezvous), 0);
     install_codex_fixture(
         &bin.join("codex"),
         &root.join("transient-failure"),
+        &rendezvous,
         &policy,
         id,
     );
@@ -186,6 +197,12 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
     assert_eq!(lookup("cancel-me")["state"], "cancelled");
     assert_eq!(lookup("cancel-me")["attempts"], 1);
     assert_eq!(lookup("cancel-me")["cancel_requested"], true);
+    assert_eq!(lookup("exhausted")["state"], "failed");
+    assert_eq!(lookup("exhausted")["attempts"], 2);
+    assert_eq!(lookup("exhausted")["validation_attempts"], 0);
+    assert!(lookup("exhausted")["result_commit"].is_null());
+    assert_eq!(lookup("blocked-by-retries")["state"], "blocked");
+    assert_eq!(lookup("blocked-by-retries")["attempts"], 0);
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), original);
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
     assert_eq!(
@@ -205,7 +222,11 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
         )
         .unwrap()
     };
-    assert!(sequence("first", "running") < sequence("second", "applying"));
+    let retry_running: i64 = db.query_row(
+        "SELECT max(sequence) FROM orchestration_events WHERE task='first' AND new_state='running'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert!(retry_running < sequence("second", "applying"));
     assert!(sequence("second", "running") < sequence("first", "applying"));
     assert!(sequence("after", "running") > sequence("first", "passed"));
     assert!(sequence("after", "running") > sequence("second", "passed"));
@@ -259,7 +280,13 @@ fn git(path: &Path, args: &[&str]) -> String {
         .to_owned()
 }
 
-fn install_codex_fixture(executable: &Path, retry: &Path, policy: &Path, session: &str) {
+fn install_codex_fixture(
+    executable: &Path,
+    retry: &Path,
+    rendezvous: &Path,
+    policy: &Path,
+    session: &str,
+) {
     let mut script = String::from(
         r#"#!/bin/sh
 set -eu
@@ -278,11 +305,13 @@ case "$input" in
 "#,
     );
     let retry = retry.to_str().unwrap().replace('\'', "'\"'\"'");
+    let rendezvous = rendezvous.to_str().unwrap().replace('\'', "'\"'\"'");
     let policy = policy.to_str().unwrap().replace('\'', "'\"'\"'");
     let agentflow = env!("CARGO_BIN_EXE_agentflow").replace('\'', "'\"'\"'");
     script.push_str(&format!(
         "*'\"id\":\"cancel-me\"'*)\n'{agentflow}' --config '{policy}' session cancel --id '{session}' --task cancel-me >/dev/null\nexec /bin/sleep 30\n;;\n"
     ));
+    script.push_str("*'\"id\":\"exhausted\"'*) exit 47 ;;\n");
     for (task, file) in [
         ("first", "first.txt"),
         ("second", "second.txt"),
@@ -292,11 +321,14 @@ case "$input" in
         script.push_str(&format!("*'\"id\":\"{task}\"'*)\n"));
         if task == "first" {
             script.push_str(&format!(
-                "if /bin/mkdir '{retry}' 2>/dev/null; then exit 47; fi\n"
+                "if /bin/mkdir '{retry}' 2>/dev/null; then exit 47; fi\nprintf 'ready\\n' > '{rendezvous}'\n"
             ));
         }
         if task == "second" {
-            script.push_str("/bin/sleep 2\n");
+            // Both provider calls must enter before either can publish proposed edits.
+            script.push_str(&format!(
+                "IFS= read -r ready < '{rendezvous}'\n[ \"$ready\" = ready ]\n"
+            ));
         }
         let events = [
             json!({"type":"thread.started","thread_id":"d7cf705a-eaa0-4ccf-93a5-2c171f81f410"}),

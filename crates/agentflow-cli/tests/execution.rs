@@ -60,14 +60,22 @@ fn json(cmd: &mut Command, status: i32) -> Value {
 struct Unrelated(String);
 impl Drop for Unrelated {
     fn drop(&mut self) {
-        let _ = Command::new("docker")
-            .args(["container", "rm", "--", &self.0])
-            .output();
+        let _ = docker().args(["container", "rm", "--", &self.0]).output();
     }
 }
 
 fn docker() -> Command {
-    Command::new("docker")
+    let endpoint = std::env::var("DOCKER_HOST").expect("set DOCKER_HOST to a local Unix socket");
+    assert!(
+        endpoint
+            .strip_prefix("unix://")
+            .is_some_and(|path| Path::new(path).is_absolute())
+    );
+    let mut command = Command::new("docker");
+    command
+        .env_remove("DOCKER_CONTEXT")
+        .args(["--host", &endpoint]);
+    command
 }
 
 #[test]
@@ -290,6 +298,63 @@ fn two_revisions_execute_in_separate_containers_and_cleanup_preserves_unrelated_
     );
     assert_eq!(failed["build"]["status"], "passed");
     assert_eq!(failed["test"]["exit_code"], 23);
+
+    fs::write(workspace.join("build.sh"), "exit 29\n").unwrap();
+    git(workspace, &["add", "build.sh"]);
+    git(workspace, &["commit", "-qm", "failed build"]);
+    let failed_build = json(&mut run_worker(&policy, &manifest, "worker-01", &base), 1);
+    assert_eq!(failed_build["build"]["status"], "failed");
+    assert_eq!(failed_build["build"]["exit_code"], 29);
+    assert_eq!(failed_build["test"]["status"], "skipped");
+    assert!(failed_build["test"]["container_id"].is_null());
+    assert!(failed_build["output_image_id"].is_null());
+    let failed_id = failed_build["run_id"].as_str().unwrap();
+    let downstream: i64 = db
+        .query_row(
+            "SELECT count(*) FROM resources WHERE run=?1 AND role IN ('image','test')",
+            [failed_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(downstream, 0);
+    let released: bool = db
+        .query_row(
+            "SELECT released_at IS NOT NULL FROM reservations WHERE run=?1",
+            [failed_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(released);
+
+    // Touch memory beyond the verified 128 MiB container limit, with a fixed iteration cap.
+    fs::write(
+        workspace.join("build.sh"),
+        "exec awk 'BEGIN { block = \"x\"; for (i = 0; i < 28; i++) block = block block; print length(block) }'\n",
+    ).unwrap();
+    git(workspace, &["add", "build.sh"]);
+    git(
+        workspace,
+        &["commit", "-qm", "bounded container memory failure"],
+    );
+    let out_of_memory = json(&mut run_worker(&policy, &manifest, "worker-01", &base), 1);
+    assert_eq!(
+        out_of_memory["build"]["status"], "failed",
+        "{out_of_memory}"
+    );
+    assert_eq!(out_of_memory["build"]["exit_code"], 137);
+    assert_eq!(out_of_memory["build"]["oom_killed"], true);
+    assert_eq!(out_of_memory["test"]["status"], "skipped");
+    assert!(
+        out_of_memory["cleanup"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["action"] == "removed")
+    );
+    assert_eq!(
+        json(agentflow(&policy).arg("status"), 0)["reserved"]["workloads"],
+        0
+    );
 
     fs::write(workspace.join("build.sh"), "sleep 30\n").unwrap();
     git(workspace, &["add", "."]);
