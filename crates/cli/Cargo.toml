@@ -8,7 +8,7 @@ description = "Local runtime for isolated development workflows"
 readme = "../../README.md"
 
 [dependencies]
-agentflow-core = { version = "=0.1.0", path = "../agentflow-core" }
+agentflow-core = { version = "=0.1.0", path = "../core" }
 clap = { version = "4", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true

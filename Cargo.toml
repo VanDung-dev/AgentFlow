@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/agentflow-core", "crates/agentflow-cli"]
-default-members = ["crates/agentflow-cli"]
+members = ["crates/core", "crates/cli"]
+default-members = ["crates/cli"]
 resolver = "3"
 
 [workspace.package]
