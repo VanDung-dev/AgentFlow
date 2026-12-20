@@ -89,6 +89,19 @@ pub fn recovery(out: &mut impl Write, report: &agentflow_core::recovery::Report)
             candidate.id, candidate.state, candidate.revision, candidate.next_member
         )?;
     }
+    for run in &report.unpublished_evidence {
+        writeln!(
+            out,
+            "Run {run} has unpublished evidence; existing files are preserved."
+        )?;
+    }
+    for temporary in &report.temporary {
+        writeln!(
+            out,
+            "Temporary directory {} {}",
+            temporary.name, temporary.action
+        )?;
+    }
     Ok(())
 }
 
@@ -142,6 +155,47 @@ pub fn resource_status(
             "  CPU {:?}, memory {:?}, storage {:?}, telemetry {:?}",
             view.pressure.cpu, view.pressure.memory, view.pressure.storage, view.pressure.telemetry
         )?;
+    }
+    Ok(())
+}
+
+pub fn stored_evidence(
+    out: &mut impl Write,
+    report: &agentflow_core::evidence::RunEvidence,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "Run {} · {} · {}",
+        report.run_id, report.revision, report.state
+    )?;
+    writeln!(out, "State root {}", report.state_root.display())?;
+    for phase in [("Build", &report.build), ("Test", &report.test)] {
+        writeln!(
+            out,
+            "{}: {}",
+            phase.0,
+            phase
+                .1
+                .as_ref()
+                .and_then(|value| value.get("status"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unavailable")
+        )?;
+    }
+    for file in &report.files {
+        writeln!(
+            out,
+            "  {} {} {}",
+            file.kind,
+            file.status,
+            file.relative_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        )?;
+    }
+    if report.files.is_empty() {
+        writeln!(out, "{}", report.historical_logs)?;
     }
     Ok(())
 }

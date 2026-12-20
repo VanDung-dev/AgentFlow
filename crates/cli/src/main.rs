@@ -11,7 +11,7 @@ use agentflow_core::{
     config::Config,
     discovery,
     error::{Error, ErrorCode, Result},
-    execution, orchestration, project, provider, recovery, worktree,
+    evidence, execution, migration, orchestration, project, provider, recovery, worktree,
 };
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
@@ -40,6 +40,16 @@ struct Cli {
 enum Action {
     /// Initialize or verify the private project state at the invocation directory.
     Init,
+    /// Preview or apply migration from an explicit legacy registry.
+    Migrate {
+        #[arg(long)]
+        from_state: PathBuf,
+        /// Include legacy worktree-only sessions from this directory.
+        #[arg(long)]
+        from_worktrees: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Inspect host, Docker, Git, and installed provider executables.
     Doctor,
     /// Build and test the committed source of a managed worker in Docker.
@@ -61,6 +71,11 @@ enum Action {
     },
     /// Read the last resource report and active reservations from the local registry.
     Status,
+    /// Inspect or manage durable validation evidence.
+    Evidence {
+        #[command(subcommand)]
+        action: EvidenceAction,
+    },
     /// Run quality gates and record independent review or final approval.
     Quality(cli_quality::QualityOptions),
     /// Prepare and verify an integration proposal.
@@ -115,12 +130,33 @@ enum SessionAction {
         #[arg(long)]
         id: uuid::Uuid,
     },
+    /// Retrieve the durable session report and verified evidence references.
+    Report {
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
     /// Request cancellation of a session or one explicitly selected task.
     Cancel {
         #[arg(long)]
         id: uuid::Uuid,
         #[arg(long)]
         task: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvidenceAction {
+    Show {
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
+    Pin {
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
+    Gc {
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -230,6 +266,47 @@ async fn execute(cli: Cli) -> Result<u8> {
                 "The invocation directory is inaccessible.",
             )
         })?;
+    if let Action::Migrate {
+        from_state,
+        from_worktrees,
+        apply,
+    } = &cli.command
+    {
+        let report = migration::run(
+            &invocation,
+            cli.repo.as_deref().unwrap_or(&invocation),
+            &config,
+            from_state,
+            from_worktrees.as_deref(),
+            *apply,
+        )
+        .await?;
+        let mut output = io::stdout().lock();
+        if cli.json {
+            write_json(&mut output, &report)
+        } else {
+            (|| -> io::Result<()> {
+                writeln!(
+                    output,
+                    "Migration {}: {}",
+                    if report.applied { "applied" } else { "preview" },
+                    report.destination.display()
+                )?;
+                for session in &report.sessions {
+                    writeln!(
+                        output,
+                        "  {} {} {}",
+                        session.session_id,
+                        session.state,
+                        session.reason.as_deref().unwrap_or("")
+                    )?;
+                }
+                Ok(())
+            })()
+        }
+        .map_err(output_error)?;
+        return Ok(0);
+    }
     let root = match &cli.command {
         Action::Worktree {
             action: WorktreeAction::Create { root, .. },
@@ -342,6 +419,55 @@ async fn execute(cli: Cli) -> Result<u8> {
             return Ok(0);
         }
         Action::Session {
+            action: SessionAction::Report { id },
+        } => {
+            let report = evidence::session_report(&config, *id).await?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                write_json(&mut out, &report)
+            } else {
+                writeln!(out, "{}", report.markdown)
+            }
+            .map_err(output_error)?;
+            return Ok(0);
+        }
+        Action::Evidence { action } => {
+            let mut out = io::stdout().lock();
+            match action {
+                EvidenceAction::Show { run } => {
+                    let report = evidence::show(&config, *run)?;
+                    if cli.json {
+                        write_json(&mut out, &report)
+                    } else {
+                        human::stored_evidence(&mut out, &report)
+                    }
+                }
+                EvidenceAction::Pin { run } => {
+                    let count = evidence::pin(&config, *run)?;
+                    if cli.json {
+                        write_json(&mut out, &serde_json::json!({"run_id":run,"pinned":count}))
+                    } else {
+                        writeln!(out, "Pinned {count} evidence file(s).")
+                    }
+                }
+                EvidenceAction::Gc { apply } => {
+                    let report = evidence::gc(&config, *apply)?;
+                    if cli.json {
+                        write_json(&mut out, &report)
+                    } else {
+                        writeln!(
+                            out,
+                            "{} {} evidence file(s).",
+                            if *apply { "Removed" } else { "Eligible" },
+                            report.files.len()
+                        )
+                    }
+                }
+            }
+            .map_err(output_error)?;
+            return Ok(0);
+        }
+        Action::Session {
             action: SessionAction::Cancel { id, task },
         } => {
             let result = orchestration::cancel(&config, *id, task.as_deref())?;
@@ -391,6 +517,8 @@ async fn execute(cli: Cli) -> Result<u8> {
                     test_script,
                     priority: *priority,
                     expected_revision: None,
+                    task: None,
+                    attempt: None,
                 },
             )
             .await?;

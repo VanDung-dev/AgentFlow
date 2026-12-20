@@ -51,11 +51,10 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let repo = root.join("primary");
-    let workers = root.join("workers");
-    let state = root.join("state");
+    let state = repo.join(".agentflow");
     let home = root.join("home");
     let bin = root.join("bin");
-    for path in [&repo, &workers, &home, &bin] {
+    for path in [&repo, &home, &bin] {
         fs::create_dir(path).unwrap();
     }
     let auth = root.join("fixture-auth.json");
@@ -70,15 +69,16 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
 
     let policy = root.join("policy.toml");
     fs::write(&policy, format!(
-        "[execution]\nstate_dir={}\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=12\n[providers]\ncodex_auth_file={}\n[agents]\nmax_workers=2\nmax_attempts=2\ntimeout_seconds=20\n",
-        serde_json::to_string(&state).unwrap(), serde_json::to_string(&auth).unwrap()
+        "[execution]\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=12\n[providers]\ncodex_auth_file={}\n[agents]\nmax_workers=2\nmax_attempts=2\ntimeout_seconds=20\n",
+        serde_json::to_string(&auth).unwrap()
     )).unwrap();
     let mut prefix = vec![bin.clone()];
     prefix.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let path = std::env::join_paths(prefix).unwrap();
     let cli = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentflow"));
-        cmd.env("PATH", &path)
+        cmd.current_dir(&repo)
+            .env("PATH", &path)
             .env("HOME", &home)
             .env("AGENTFLOW_AMBIENT_SECRET", "fixture-only");
         if std::env::var_os("DOCKER_CONFIG").is_none()
@@ -135,8 +135,7 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
         cli()
             .arg("--repo")
             .arg(&repo)
-            .args(["worktree", "create", "--count", "8", "--root"])
-            .arg(&workers),
+            .args(["worktree", "create", "--count", "8"]),
         0,
     );
     let manifest = session["manifest"].as_str().unwrap();
@@ -149,6 +148,7 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
         &root.join("transient-failure"),
         &rendezvous,
         &policy,
+        &repo,
         id,
     );
     let report = json_output(
@@ -245,6 +245,40 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
     }
     let status = json_output(cli().args(["session", "status", "--id", id]), 0);
     assert_eq!(status, report);
+    let durable = json_output(cli().args(["session", "report", "--id", id]), 0);
+    assert_eq!(durable["plan_available"], true);
+    assert_eq!(durable["tasks"].as_array().unwrap().len(), 8);
+    assert_eq!(durable["runs"].as_array().unwrap().len(), 3);
+    let first = durable["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["task"]["id"] == "first")
+        .unwrap();
+    assert_eq!(first["changed_paths"], serde_json::json!(["first.txt"]));
+    assert!(
+        state
+            .join(first["changes_patch"].as_str().unwrap())
+            .is_file()
+    );
+    assert_eq!(
+        fs::read(state.join("sessions").join(id).join("plan.toml")).unwrap(),
+        fs::read(&plan).unwrap()
+    );
+    assert!(
+        state
+            .join(durable["report_markdown"].as_str().unwrap())
+            .is_file()
+    );
+    assert!(
+        durable["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["manifest"].is_object()
+                && run["task"].is_string()
+                && run["attempt"] == 1)
+    );
     let repeated = json_output(
         cli()
             .args([
@@ -285,6 +319,7 @@ fn install_codex_fixture(
     retry: &Path,
     rendezvous: &Path,
     policy: &Path,
+    repo: &Path,
     session: &str,
 ) {
     let mut script = String::from(
@@ -307,9 +342,10 @@ case "$input" in
     let retry = retry.to_str().unwrap().replace('\'', "'\"'\"'");
     let rendezvous = rendezvous.to_str().unwrap().replace('\'', "'\"'\"'");
     let policy = policy.to_str().unwrap().replace('\'', "'\"'\"'");
+    let repo = repo.to_str().unwrap().replace('\'', "'\"'\"'");
     let agentflow = env!("CARGO_BIN_EXE_agentflow").replace('\'', "'\"'\"'");
     script.push_str(&format!(
-        "*'\"id\":\"cancel-me\"'*)\n'{agentflow}' --config '{policy}' session cancel --id '{session}' --task cancel-me >/dev/null\nexec /bin/sleep 30\n;;\n"
+        "*'\"id\":\"cancel-me\"'*)\n(cd '{repo}' && '{agentflow}' --config '{policy}' session cancel --id '{session}' --task cancel-me >/dev/null)\nexec /bin/sleep 30\n;;\n"
     ));
     script.push_str("*'\"id\":\"exhausted\"'*) exit 47 ;;\n");
     for (task, file) in [

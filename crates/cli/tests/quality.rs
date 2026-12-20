@@ -60,10 +60,9 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let repo = root.join("repo");
-        let worktrees = root.join("worktrees");
-        let state = root.join("state");
+        let state = repo.join(".agentflow");
         let config = root.join("agentflow.toml");
-        for path in [&repo, &worktrees, &root.join("home")] {
+        for path in [&repo, &root.join("home")] {
             fs::create_dir(path).unwrap();
         }
         let key = |name: &str| {
@@ -85,14 +84,13 @@ impl Fixture {
         let final_key = key("approver");
         let self_key = key("affiliate");
         fs::write(&config, format!(
-            "[execution]\nstate_dir={}\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=10\n\
+            "[execution]\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=10\n\
              [quality]\nbase_image='{base}'\nbuild_script='ci/build.sh'\nunit_script='ci/unit.sh'\nintegration_script='ci/integration.sh'\nregression_script='ci/regression.sh'\n\
              [quality.static_analysis]\nscript='ci/static.sh'\nrequired=true\n\
              [quality.security]\nscript='ci/security.sh'\nrequired=true\n\
              [quality.reviewers.reviewer]\npublic_key='{review_key}'\n\
              [quality.reviewers.affiliate]\npublic_key='{self_key}'\nworker='worker-01'\n\
              [quality.approvers.approver]\npublic_key='{final_key}'\n",
-            serde_json::to_string(&state).unwrap()
         )).unwrap();
 
         fs::create_dir(repo.join("ci")).unwrap();
@@ -125,8 +123,7 @@ impl Fixture {
             cli_at(&root, &config)
                 .arg("--repo")
                 .arg(&repo)
-                .args(["worktree", "create", "--count", "2", "--root"])
-                .arg(&worktrees),
+                .args(["worktree", "create", "--count", "2"]),
             0,
         );
         let workers = [0, 1]
@@ -220,7 +217,8 @@ fn cli_at(root: &Path, config: &Path) -> Command {
     {
         cli.env("DOCKER_CONFIG", PathBuf::from(home).join(".docker"));
     }
-    cli.env("HOME", root.join("home"))
+    cli.current_dir(root.join("repo"))
+        .env("HOME", root.join("home"))
         .args(["--json", "--config"])
         .arg(config);
     cli
@@ -475,6 +473,26 @@ fn verified_integration_requires_current_signed_gates_and_rebuilds_after_conflic
     assert_eq!(git(&fixture.repo, &["status", "--porcelain"]), "");
     assert_eq!(git(one, &["rev-parse", "HEAD"]), worker_revisions[0]);
     assert_eq!(git(two, &["rev-parse", "HEAD"]), worker_revisions[1]);
+    let run = gate(&report, "build")["execution_run"].as_str().unwrap();
+    let durable = json(fixture.cli().args(["evidence", "show", "--run", run]), 0);
+    let log = durable["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["kind"] == "build_log")
+        .unwrap();
+    let log = fixture.state.join(log["relative_path"].as_str().unwrap());
+    let original = fs::read(&log).unwrap();
+    fs::write(&log, "tampered").unwrap();
+    error(
+        fixture.integration("proposal").args(["--candidate", id]),
+        "gate_blocked",
+    );
+    fs::write(&log, original).unwrap();
+    assert_eq!(
+        json(fixture.integration("proposal").args(["--candidate", id]), 0)["candidate"]["revision"],
+        candidate["revision"]
+    );
 
     let bad = json(
         fixture

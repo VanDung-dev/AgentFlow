@@ -806,3 +806,32 @@ fn refuses_symlink_tracked_and_unbound_project_state() {
     );
     assert!(!state.join("project.json").exists());
 }
+
+#[test]
+#[ignore = "requires the installed Codex CLI and an OS sandbox probe; no inference"]
+fn local_project_codex_probe_denies_project_state_access() {
+    let fixture = Fixture::new();
+    stdout(
+        fixture
+            .cli()
+            .current_dir(&fixture.repo)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let report = stdout(
+        fixture
+            .cli()
+            .current_dir(&fixture.repo)
+            .args(["provider", "--verify-sandbox", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["sandbox_probe"], "verified_read_only_workspace");
+    assert_eq!(
+        fs::read_dir(fixture.repo.join(".agentflow/tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
