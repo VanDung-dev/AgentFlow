@@ -4,9 +4,38 @@ use crate::{
     worktree::Session,
 };
 
+#[tokio::test]
+async fn separate_registries_cannot_hold_the_host_admission_domain_together() {
+    let fixture = tempfile::tempdir().unwrap();
+    let first = fixture.path().join("first");
+    let second = fixture.path().join("second");
+    let coordination = fixture.path().join("coordination");
+    let registry = Registry::open(Some(&first), true).unwrap();
+    let peer = Registry::open(Some(&first), false).unwrap();
+    let other = Registry::open(Some(&second), true).unwrap();
+    let held = registry.host_domain_in(&coordination).await.unwrap();
+    let shared = peer.host_domain_in(&coordination).await.unwrap();
+    let error = other.host_domain_in(&coordination).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResourceDeferred);
+    assert_eq!(
+        fs::read_to_string(coordination.join("domain.lock"))
+            .unwrap()
+            .len(),
+        64
+    );
+    drop(held);
+    assert_eq!(
+        other.host_domain_in(&coordination).await.unwrap_err().code,
+        ErrorCode::ResourceDeferred
+    );
+    drop(shared);
+    assert!(other.host_domain_in(&coordination).await.is_ok());
+}
+
 fn source() -> Source {
     Source {
         session: Session {
+            project: None,
             schema_version: 1,
             session_id: Uuid::new_v4(),
             repository: "/fixture".into(),

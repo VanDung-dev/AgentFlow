@@ -13,6 +13,8 @@ const MAX_POLICY_BYTES: u64 = 64 * 1024;
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    #[serde(skip)]
+    pub project: Option<crate::project::Project>,
     pub discovery: DiscoveryPolicy,
     pub docker: DockerPolicy,
     pub git: GitPolicy,

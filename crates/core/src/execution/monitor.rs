@@ -32,7 +32,10 @@ impl<'a> Monitor<'a> {
             docker,
             state: state.to_owned(),
             workspace: workspace.to_owned(),
-            temporary: std::env::temp_dir(),
+            temporary: config
+                .project
+                .as_ref()
+                .map_or_else(std::env::temp_dir, crate::project::Project::temporary_root),
             workspace_bytes: None,
             detailed_at: None,
         }
@@ -49,6 +52,11 @@ impl<'a> Monitor<'a> {
             self.state.clone(),
             self.temporary.clone(),
         ];
+        let scan = if self.config.project.is_some() {
+            self.state.clone()
+        } else {
+            self.workspace.clone()
+        };
         let docker_backing = self.config.storage.docker_backing_path.clone();
         let cached = registry
             .latest(&self.docker.engine.id)?
@@ -85,7 +93,7 @@ impl<'a> Monitor<'a> {
             tokio::task::spawn_blocking(move || {
                 let capacity = paths.each_ref().map(|path| storage::fs_measurement(path));
                 let workspace = detailed
-                    .then(|| storage::walk(&paths[0], Duration::from_millis(250)).ok())
+                    .then(|| storage::walk(&scan, Duration::from_millis(250)).ok())
                     .flatten()
                     .map(|report| report.allocated_bytes);
                 let backing = docker_backing.as_deref().and_then(storage::fs_measurement);

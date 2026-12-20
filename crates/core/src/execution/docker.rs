@@ -118,7 +118,7 @@ impl Docker {
                 .ok_or_else(|| {
                     unavailable("Docker requires an accessible configured local Unix endpoint.")
                 })?;
-        let config = tempfile::tempdir()
+        let config = crate::project::temporary_directory(config.project.as_ref())
             .map_err(|_| unavailable("Could not isolate Docker client configuration."))?;
         let mut docker = Self {
             program,

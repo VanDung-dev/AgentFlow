@@ -129,7 +129,11 @@ impl DockerCli {
     }
 }
 
-pub async fn discover(enabled: bool, deadline: Duration) -> Docker {
+pub async fn discover(
+    enabled: bool,
+    deadline: Duration,
+    project: Option<&crate::project::Project>,
+) -> Docker {
     if !enabled {
         return Docker::unavailable(false, "Docker probes are disabled by policy.");
     }
@@ -188,7 +192,7 @@ pub async fn discover(enabled: bool, deadline: Duration) -> Docker {
         cli.local_query(&endpoint, &["info", "--format",
             r#"{"architecture":{{json .Architecture}},"operating_system":{{json .OSType}},"logical_cpus":{{json .NCPU}},"memory_bytes":{{json .MemTotal}}}"#], None),
         cli.local_query(&endpoint, &["system", "df", "--format", "json"], None),
-        buildkit(&cli, &endpoint, report.buildx_version.as_value().is_some()),
+        buildkit(&cli, &endpoint, report.buildx_version.as_value().is_some(), project),
     );
     report.capacity = parse_query(
         capacity,
@@ -221,13 +225,18 @@ fn local_socket(endpoint: &str) -> bool {
         .is_some_and(|path| Path::new(path).is_absolute() && !path.contains(['\n', '\r', '\0']))
 }
 
-async fn buildkit(cli: &DockerCli, endpoint: &str, has_plugin: bool) -> Observation<String> {
+async fn buildkit(
+    cli: &DockerCli,
+    endpoint: &str,
+    has_plugin: bool,
+    project: Option<&crate::project::Project>,
+) -> Observation<String> {
     if !has_plugin {
         return Observation::unavailable(
             "Local Engine BuildKit inspection requires Docker Buildx.",
         );
     }
-    let Ok(state) = tempfile::tempdir() else {
+    let Ok(state) = crate::project::temporary_directory(project) else {
         return Observation::unavailable("Could not isolate Buildx discovery state.");
     };
     let output = cli

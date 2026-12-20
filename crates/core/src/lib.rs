@@ -5,6 +5,7 @@ pub mod execution;
 pub mod git;
 pub mod observation;
 pub mod orchestration;
+pub mod project;
 pub mod provider;
 pub mod quality;
 pub mod recovery;

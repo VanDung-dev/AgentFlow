@@ -207,6 +207,7 @@ pub(crate) fn safe_path(path: &str) -> bool {
                 && !matches!(
                     lower.as_str(),
                     ".git"
+                        | ".agentflow"
                         | ".gitmodules"
                         | ".gitattributes"
                         | ".codex"

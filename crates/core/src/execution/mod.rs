@@ -143,6 +143,8 @@ pub struct RunRequest<'a> {
 #[derive(Debug, Serialize)]
 pub struct ResourceStatus {
     pub schema_version: u32,
+    pub state_root: std::path::PathBuf,
+    pub project_id: Option<Uuid>,
     pub reserved: Budget,
     pub unknown_reservations: u32,
     pub engines: Vec<EngineStatus>,
@@ -225,10 +227,14 @@ pub(crate) async fn run_controlled(
             "Scripts must be relative paths within the committed snapshot.",
         ));
     }
+    if config.project.is_some() {
+        crate::project::validate_session(config, &snapshot::read_session(request.manifest)?)?;
+    }
     let docker = Docker::connect(config).await?;
     docker.validate_limits(&config.execution)?;
     docker.base(request.base_image).await?;
     let source = snapshot::inspect(request.manifest, request.worker, config.git_timeout()).await?;
+    crate::project::validate_session(config, &source.session)?;
     if request
         .expected_revision
         .is_some_and(|revision| revision != source.revision)
@@ -240,7 +246,7 @@ pub(crate) async fn run_controlled(
     }
 
     let state = registry::state_path(config.execution.state_dir.as_deref())?;
-    if state.starts_with(&source.session.repository)
+    if (config.project.is_none() && state.starts_with(&source.session.repository))
         || state.starts_with(&source.session.git_common_dir)
         || source
             .session

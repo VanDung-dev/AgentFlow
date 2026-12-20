@@ -87,7 +87,7 @@ impl Codex {
             program,
             version: value.to_owned(),
         };
-        let fixture = tempfile::tempdir()
+        let fixture = crate::project::temporary_directory(config.project.as_ref())
             .map_err(|_| unavailable("Could not create a private Codex probe directory."))?;
         let home = PrivateHome::new(fixture.path(), None)?;
         for (args, flags) in [
@@ -152,9 +152,10 @@ impl Codex {
     }
 
     pub async fn verify(&self, config: &Config) -> Result<()> {
-        let fixture = tempfile::tempdir().map_err(|_| {
-            unavailable("Could not create a private Codex sandbox probe directory.")
-        })?;
+        let fixture =
+            crate::project::temporary_directory(config.project.as_ref()).map_err(|_| {
+                unavailable("Could not create a private Codex sandbox probe directory.")
+            })?;
         let view = fixture
             .path()
             .canonicalize()

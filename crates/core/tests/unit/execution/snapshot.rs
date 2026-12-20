@@ -4,6 +4,8 @@ fn snapshot_paths_and_symlinks_must_stay_within_the_tree() {
     assert!(safe_path(Path::new("scripts/test.sh")));
     assert!(!safe_path(Path::new("scripts/../test.sh")));
     assert!(!safe_path(Path::new("/tmp/test.sh")));
+    assert!(!safe_path(Path::new(".agentflow/registry.sqlite3")));
+    assert!(!safe_path(Path::new("nested/.AgentFlow/project.json")));
     assert!(scoped_link(Path::new("scripts/tool"), Path::new("../tool")));
     assert!(!scoped_link(
         Path::new("scripts/tool"),

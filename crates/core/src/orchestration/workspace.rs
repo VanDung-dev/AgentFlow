@@ -26,7 +26,8 @@ impl View {
         let git = Git::new(&source.workspace, config.git_timeout())?;
         let limit = u64::from(config.execution.snapshot_mib.min(16)) * 1024 * 1024;
         let bytes = git.archive(&source.revision, limit).await?;
-        let temporary = tempfile::tempdir().map_err(io_error)?;
+        let temporary =
+            crate::project::temporary_directory(config.project.as_ref()).map_err(io_error)?;
         let root = temporary
             .path()
             .canonicalize()

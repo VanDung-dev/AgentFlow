@@ -160,7 +160,10 @@ fn safe_relative(path: &str) -> bool {
     path.len() <= 240
         && !path.contains(['\\', '\0', '\r', '\n'])
         && path.split('/').all(|part| {
-            !part.is_empty() && !matches!(part, "." | "..") && !part.eq_ignore_ascii_case(".git")
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && !part.eq_ignore_ascii_case(".git")
+                && !part.eq_ignore_ascii_case(".agentflow")
         })
 }
 

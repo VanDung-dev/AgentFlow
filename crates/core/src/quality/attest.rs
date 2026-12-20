@@ -69,10 +69,11 @@ pub(super) async fn verify(
     message: &[u8],
     signature: &[u8],
     timeout: std::time::Duration,
+    project: Option<&crate::project::Project>,
 ) -> Result<()> {
     let program = process::executable("ssh-keygen")
         .ok_or_else(|| rejected("ssh-keygen with SSH signature verification is required."))?;
-    let fixture = tempfile::tempdir()
+    let fixture = crate::project::temporary_directory(project)
         .map_err(|_| rejected("Could not allocate private signature verification state."))?;
     let allowed = fixture.path().join("allowed_signers");
     let proof = fixture.path().join("signature");

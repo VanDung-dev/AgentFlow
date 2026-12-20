@@ -153,6 +153,33 @@ impl Registry {
                 .execute_batch(include_str!("../recovery/schema.sql"))
                 .map_err(sql_error)?;
         }
+        if let Some(project) = crate::project::read_binding(&directory)? {
+            let common_dir = utf8(&project.git_common_dir)?;
+            let id = project.project_id.to_string();
+            let existing: u32 = migration
+                .query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
+                .map_err(sql_error)?;
+            if existing == 0 && create {
+                migration
+                    .execute(
+                        "INSERT INTO projects VALUES (?1, ?2)",
+                        params![id, common_dir],
+                    )
+                    .map_err(sql_error)?;
+            } else if existing != 1
+                || !migration
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND git_common_dir=?2)",
+                        params![id, common_dir],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(sql_error)?
+            {
+                return Err(registry_error(
+                    "SQLite project identity differs from the local project binding.",
+                ));
+            }
+        }
         migration.commit().map_err(sql_error)?;
         Ok(Self {
             db,
@@ -306,7 +333,11 @@ impl Registry {
                 registry_error("An absolute home directory is required for host admission.")
             })?;
         let path = home.join(".agentflow-admission");
-        private_directory(&path, true)?;
+        self.host_domain_in(&path).await
+    }
+
+    async fn host_domain_in(&self, path: &Path) -> Result<File> {
+        private_directory(path, true)?;
         let gate = private_file(&path.join("gate.lock"))?;
         tokio::time::timeout(Duration::from_millis(250), async {
             loop {
@@ -322,10 +353,11 @@ impl Registry {
         .map_err(|_| deferred("Host admission coordination is busy."))??;
         let mut domain = private_file(&path.join("domain.lock"))?;
         let state = utf8(&self.directory)?;
+        let identity = super::snapshot::sha256(state.as_bytes());
         if lock_file(&domain, libc::LOCK_EX).is_ok() {
             domain
                 .set_len(0)
-                .and_then(|()| domain.write_all(state.as_bytes()))
+                .and_then(|()| domain.write_all(identity.as_bytes()))
                 .map_err(lock_io)?;
             lock_file(&domain, libc::LOCK_SH)?;
         } else {
@@ -335,7 +367,8 @@ impl Registry {
                 .take(16 * 1024)
                 .read_to_string(&mut registered)
                 .map_err(lock_io)?;
-            if registered != state {
+            // Older supervisors record the canonical path directly.
+            if registered != identity && registered != state {
                 return Err(deferred(
                     "Another AgentFlow state directory already holds the host admission domain.",
                 ));
@@ -548,6 +581,9 @@ impl Registry {
         let (reserved, unknown) = totals(&self.db)?;
         Ok(super::ResourceStatus {
             schema_version: 1,
+            state_root: self.directory.clone(),
+            project_id: crate::project::read_binding(&self.directory)?
+                .map(|project| project.project_id),
             reserved,
             unknown_reservations: unknown,
             engines,
@@ -815,12 +851,11 @@ fn json_error(_: serde_json::Error) -> Error {
 }
 
 pub(crate) fn state_path(path: Option<&Path>) -> Result<PathBuf> {
-    let path = match path {
-        Some(path) => path.to_owned(),
-        None => std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(".agentflow"))
-            .ok_or_else(|| registry_error("Execution state directory is required."))?,
-    };
+    let path = path.ok_or_else(|| {
+        registry_error(
+            "Resolve a project context or explicitly select a legacy execution state directory.",
+        )
+    })?;
     if !path.is_absolute() {
         return Err(registry_error("Execution state path must be absolute."));
     }

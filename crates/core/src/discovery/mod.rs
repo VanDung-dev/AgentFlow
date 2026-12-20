@@ -2,7 +2,7 @@ pub(crate) mod docker;
 pub(crate) mod host;
 pub(crate) mod storage;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -16,6 +16,8 @@ use crate::{
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub schema_version: u32,
+    pub state_root: Option<PathBuf>,
+    pub project_id: Option<uuid::Uuid>,
     pub host: host::Host,
     pub storage: storage::Storage,
     pub docker: docker::Docker,
@@ -36,7 +38,7 @@ pub async fn discover(directory: &Path, config: &Config) -> Report {
     let deadline = config.probe_timeout();
     let (host, docker, git) = tokio::join!(
         host::discover(),
-        docker::discover(config.docker.enabled, deadline),
+        docker::discover(config.docker.enabled, deadline, config.project.as_ref()),
         git::discover(directory, deadline),
     );
     let repo = git.repository.as_value().map(|repo| repo.root.clone());
@@ -67,6 +69,8 @@ pub async fn discover(directory: &Path, config: &Config) -> Report {
         .collect();
     Report {
         schema_version: 1,
+        state_root: config.execution.state_dir.clone(),
+        project_id: config.project.as_ref().map(|project| project.project_id),
         host,
         storage,
         docker,

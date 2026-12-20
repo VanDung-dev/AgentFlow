@@ -104,9 +104,12 @@ pub async fn run(config: &Config, manifest: Option<&Path>, apply: bool) -> Resul
         ));
     }
     let explicit = manifest.map(read_session).transpose()?;
+    if let Some(session) = &explicit {
+        crate::project::validate_session(config, session)?;
+    }
     let state = crate::execution::registry::state_path(config.execution.state_dir.as_deref())?;
     if explicit.as_ref().is_some_and(|session| {
-        state.starts_with(&session.repository)
+        (config.project.is_none() && state.starts_with(&session.repository))
             || state.starts_with(&session.git_common_dir)
             || state.starts_with(
                 session

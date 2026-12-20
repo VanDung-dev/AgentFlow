@@ -119,6 +119,15 @@ impl Git {
         branch: &str,
         revision: &str,
     ) -> Result<String> {
+        if paths
+            .iter()
+            .any(|path| crate::project::contains_state(Path::new(path)))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeViolation,
+                "Managed project state cannot be staged.",
+            ));
+        }
         self.require_worker_head(branch, revision).await?;
         let mut add = self.without_filters().await?;
         add.env("GIT_LITERAL_PATHSPECS", "1")
@@ -223,9 +232,16 @@ impl Git {
             .split(|b| *b == 0)
             .filter(|path| !path.is_empty())
             .map(|path| {
-                std::str::from_utf8(path)
+                let path = std::str::from_utf8(path)
                     .map(str::to_owned)
-                    .map_err(|_| unsupported("Integration requires UTF-8 changed paths."))
+                    .map_err(|_| unsupported("Integration requires UTF-8 changed paths."))?;
+                if crate::project::contains_state(Path::new(&path)) {
+                    return Err(Error::new(
+                        ErrorCode::ScopeViolation,
+                        "Integration changes include a managed project state path.",
+                    ));
+                }
+                Ok(path)
             })
             .collect()
     }

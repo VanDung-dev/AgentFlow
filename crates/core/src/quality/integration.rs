@@ -121,6 +121,7 @@ async fn drive(context: &mut Context<'_>, mut candidate: Candidate) -> Result<Ca
             worktree::reconcile(context.config, &candidate.manifest, true).await?;
         }
         let session = snapshot::read_session(&candidate.manifest)?;
+        crate::project::validate_session(context.config, &session)?;
         if session.session_id != candidate.id
             || session
                 .worktrees
@@ -136,6 +137,7 @@ async fn drive(context: &mut Context<'_>, mut candidate: Candidate) -> Result<Ca
     }
 
     let session = snapshot::read_session(&candidate.manifest)?;
+    crate::project::validate_session(context.config, &session)?;
     if session.repository != context.source.repository
         || session.git_common_dir != context.source.git_common_dir
         || session.base_commit != context.source.base_commit

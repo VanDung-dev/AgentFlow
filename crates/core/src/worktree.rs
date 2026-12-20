@@ -20,6 +20,8 @@ pub const MAX_WORKTREES_PER_REQUEST: u16 = 32;
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Session {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::project::Project>,
     pub session_id: Uuid,
     pub repository: PathBuf,
     pub git_common_dir: PathBuf,
@@ -62,6 +64,7 @@ pub(crate) async fn reconcile(
     apply: bool,
 ) -> Result<Vec<WorkspaceRecovery>> {
     let session = read_session(manifest)?;
+    crate::project::validate_session(config, &session)?;
     let directory = session
         .manifest
         .parent()
@@ -172,13 +175,34 @@ pub async fn create(
     }
 
     let known_worktrees = git.worktrees().await?;
+    if known_worktrees.iter().any(|tree| {
+        tree.path == repository
+            && tree
+                .branch
+                .as_ref()
+                .is_some_and(|branch| branch.starts_with("refs/heads/agentflow/"))
+    }) {
+        return Err(unsafe_root(
+            "A managed worker checkout cannot create another worktree session.",
+        ));
+    }
+    let local = config.project.as_ref().is_some_and(|project| {
+        project.repository == repository
+            && project.git_common_dir == git_common_dir
+            && project.worktree_root() == root
+    });
+    if config.project.is_some() && !local {
+        return Err(unsafe_root(
+            "Workspace root differs from the verified project context.",
+        ));
+    }
     if root.starts_with(&git_common_dir)
         || known_worktrees.iter().any(|tree| {
             let path = tree
                 .path
                 .canonicalize()
                 .unwrap_or_else(|_| tree.path.clone());
-            root.starts_with(path)
+            root.starts_with(&path) && !(local && path == repository)
         })
     {
         return Err(unsafe_root(
@@ -190,6 +214,7 @@ pub async fn create(
     let directory = root.join(format!("session-{}", session_id.simple()));
     let session = Session {
         schema_version: 1,
+        project: config.project.clone(),
         session_id,
         repository,
         git_common_dir,
@@ -231,6 +256,7 @@ pub(crate) async fn create_integration(
     candidate: Uuid,
     config: &Config,
 ) -> Result<Session> {
+    crate::project::validate_session(config, source)?;
     let manifest = integration_manifest(source, candidate)?;
     let directory = manifest
         .parent()
@@ -238,15 +264,19 @@ pub(crate) async fn create_integration(
         .to_owned();
     let root = validate_root(directory.parent())?;
     let git = Git::new(&source.repository, config.git_timeout())?;
+    let local = config
+        .project
+        .as_ref()
+        .is_some_and(|project| project.worktree_root() == root);
     if git.root().await? != source.repository
         || git.common_dir().await? != source.git_common_dir
         || root.starts_with(&source.git_common_dir)
         || git.worktrees().await?.iter().any(|tree| {
-            root.starts_with(
-                tree.path
-                    .canonicalize()
-                    .unwrap_or_else(|_| tree.path.clone()),
-            )
+            let path = tree
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| tree.path.clone());
+            root.starts_with(&path) && !(local && path == source.repository)
         })
     {
         return Err(unsafe_root(
@@ -255,6 +285,7 @@ pub(crate) async fn create_integration(
     }
     let session = Session {
         schema_version: 1,
+        project: source.project.clone(),
         session_id: candidate,
         repository: source.repository.clone(),
         git_common_dir: source.git_common_dir.clone(),
@@ -401,3 +432,7 @@ fn persist(directory: &Path, session: &Session) -> Result<()> {
         )
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/worktree.rs"]
+mod tests;

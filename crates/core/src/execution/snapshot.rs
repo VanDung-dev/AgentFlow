@@ -182,6 +182,19 @@ pub(crate) async fn inspect(
             "snapshot tree inspection",
         )
         .await?;
+    if tree.split(|b| *b == 0).any(|entry| {
+        entry
+            .splitn(2, |byte| *byte == b'\t')
+            .nth(1)
+            .is_some_and(|path| {
+                path.split(|byte| *byte == b'/')
+                    .any(|part| part.eq_ignore_ascii_case(b".agentflow"))
+            })
+    }) {
+        return Err(invalid(
+            "Committed source contains a managed project state path.",
+        ));
+    }
     if tree
         .split(|b| *b == 0)
         .any(|entry| entry.starts_with(b"160000 "))
@@ -208,8 +221,14 @@ pub(super) async fn prepare(
     let raw = git.archive(&source.revision, limit).await?;
     let directory = format!("af-src-{}", uuid::Uuid::new_v4().simple());
     let test_script_path = format!("/{directory}-test.sh");
-    let (tar, digest, test_script_digest) =
-        package(raw, &directory, &test_script_path, script_paths, limit)?;
+    let (tar, digest, test_script_digest) = package(
+        raw,
+        &directory,
+        &test_script_path,
+        script_paths,
+        limit,
+        source.session.project.as_ref(),
+    )?;
     Ok(Payload {
         digest,
         directory,
@@ -225,6 +244,7 @@ fn package(
     test_script_path: &str,
     scripts: [&str; 2],
     limit: u64,
+    project: Option<&crate::project::Project>,
 ) -> Result<(File, String, String)> {
     let fail = |_| invalid("Could not package the committed source snapshot.");
     let mut input = tar::Archive::new(Cursor::new(raw));
@@ -330,7 +350,11 @@ fn package(
             "Packaged source snapshot exceeds the configured size limit.",
         ));
     }
-    let mut file = tempfile::tempfile().map_err(fail)?;
+    let mut file = match project {
+        Some(project) => tempfile::tempfile_in(project.temporary_root()),
+        None => tempfile::tempfile(),
+    }
+    .map_err(fail)?;
     file.write_all(&archive).map_err(fail)?;
     file.rewind().map_err(fail)?;
     Ok((file, sha256(&archive), sha256(&test_script)))
@@ -370,6 +394,7 @@ pub(crate) fn sha256(content: &[u8]) -> String {
 
 pub(super) fn safe_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
+        && !crate::project::contains_state(path)
         && path
             .components()
             .all(|part| matches!(part, Component::Normal(_)))

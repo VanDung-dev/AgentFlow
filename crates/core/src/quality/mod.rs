@@ -277,6 +277,7 @@ pub async fn record(
         &raw,
         &signature,
         config.probe_timeout(),
+        config.project.as_ref(),
     )
     .await?;
     let checked = context.subject(&value.subject).await?;
@@ -331,6 +332,7 @@ impl<'a> Context<'a> {
         policy.validate()?;
         let digest = policy.digest(config)?;
         let source = snapshot::read_session(manifest)?;
+        crate::project::validate_session(config, &source)?;
         if !policy::valid_revision(&source.base_commit)
             || source
                 .worktrees
@@ -350,7 +352,7 @@ impl<'a> Context<'a> {
             ));
         }
         let state = registry::state_path(config.execution.state_dir.as_deref())?;
-        if state.starts_with(&source.repository)
+        if (config.project.is_none() && state.starts_with(&source.repository))
             || state.starts_with(&source.git_common_dir)
             || source
                 .worktrees
@@ -384,6 +386,7 @@ impl<'a> Context<'a> {
         if policy::worker_id(name) {
             let source =
                 snapshot::inspect(&self.source.manifest, name, self.config.git_timeout()).await?;
+            crate::project::validate_session(self.config, &source.session)?;
             let git = Git::new(&source.workspace, self.config.git_timeout())?;
             if git.merge_head().await?.is_some()
                 || !git
@@ -416,6 +419,7 @@ impl<'a> Context<'a> {
             self.config.git_timeout(),
         )
         .await?;
+        crate::project::validate_session(self.config, &source.session)?;
         let git = Git::new(&candidate.worktree, self.config.git_timeout())?;
         if git.merge_head().await?.is_some() {
             return Err(blocked("The integration workspace has a pending merge."));

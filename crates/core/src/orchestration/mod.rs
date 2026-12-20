@@ -77,6 +77,7 @@ pub async fn run(
     }
     let plan = Plan::load(plan_file)?;
     let session = snapshot::read_session(manifest)?;
+    crate::project::validate_session(config, &session)?;
     if plan.tasks.iter().any(|task| {
         !session.worktrees.iter().any(|worker| {
             worker.worker_id == task.worker && worker.state == WorkspaceState::Created
@@ -87,7 +88,7 @@ pub async fn run(
         ));
     }
     let state = registry::state_path(config.execution.state_dir.as_deref())?;
-    if state.starts_with(&session.repository)
+    if (config.project.is_none() && state.starts_with(&session.repository))
         || state.starts_with(&session.git_common_dir)
         || session
             .worktrees
@@ -338,6 +339,7 @@ impl Controller<'_> {
         }
         let source =
             snapshot::inspect(self.manifest, &task.worker, self.config.git_timeout()).await?;
+        crate::project::validate_session(self.config, &source.session)?;
         if matches!(record.state, State::Crashed | State::Recovering) {
             if record.state == State::Crashed {
                 store.transition(&task.id, State::Recovering, Update::default())?;
