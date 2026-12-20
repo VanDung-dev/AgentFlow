@@ -26,6 +26,8 @@ pub struct Report {
     pub orchestration: Vec<Coordinator>,
     pub quality: Vec<Assessment>,
     pub integrations: Vec<Integration>,
+    pub unpublished_evidence: Vec<String>,
+    pub temporary: Vec<crate::project::TemporaryRecovery>,
 }
 
 impl Report {
@@ -135,6 +137,16 @@ pub async fn run(config: &Config, manifest: Option<&Path>, apply: bool) -> Resul
     let coordinators = coordinators(config, &mut registry, apply)?;
     let quality = assessments(&mut registry, apply)?;
     let integrations = integrations(&mut registry)?;
+    let unpublished_evidence = crate::evidence::reconcile(&mut registry, apply)?;
+    let temporary = if let Some(project) = &config.project {
+        crate::project::recover_temporary(
+            project,
+            apply,
+            coordinators.iter().any(|session| session.active),
+        )?
+    } else {
+        Vec::new()
+    };
     let mut worktrees = Vec::new();
     for (path, id) in manifests {
         let status = match read_session(&path) {
@@ -166,6 +178,8 @@ pub async fn run(config: &Config, manifest: Option<&Path>, apply: bool) -> Resul
         orchestration: coordinators,
         quality,
         integrations,
+        unpublished_evidence,
+        temporary,
     })
 }
 

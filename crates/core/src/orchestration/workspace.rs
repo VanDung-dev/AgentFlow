@@ -17,7 +17,7 @@ use crate::{
 use super::plan::{Task, safe_path, within};
 
 pub(super) struct View {
-    _temporary: tempfile::TempDir,
+    _temporary: crate::project::TemporaryDirectory,
     pub root: PathBuf,
 }
 

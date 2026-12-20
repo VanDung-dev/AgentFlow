@@ -1,7 +1,7 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -46,11 +46,135 @@ impl Project {
     }
 }
 
-pub(crate) fn temporary_directory(project: Option<&Project>) -> std::io::Result<tempfile::TempDir> {
-    match project {
-        Some(project) => tempfile::tempdir_in(project.temporary_root()),
-        None => tempfile::tempdir(),
+pub(crate) struct TemporaryDirectory {
+    directory: tempfile::TempDir,
+    _lease: Option<File>,
+}
+
+impl TemporaryDirectory {
+    pub fn path(&self) -> &Path {
+        self.directory.path()
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct TemporaryOwner {
+    project_id: Uuid,
+    name: String,
+}
+
+pub(crate) fn temporary_directory(
+    project: Option<&Project>,
+) -> std::io::Result<TemporaryDirectory> {
+    let Some(project) = project else {
+        return Ok(TemporaryDirectory {
+            directory: tempfile::tempdir()?,
+            _lease: None,
+        });
+    };
+    let directory = tempfile::Builder::new()
+        .prefix("af-tmp-")
+        .tempdir_in(project.temporary_root())?;
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    let lease = crate::execution::registry::exclusive_lock(&directory.path().join("temp.lock"))
+        .map_err(|_| std::io::Error::other("Could not acquire private temporary lease"))?;
+    let name = directory
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::other("Invalid temporary directory"))?
+        .to_owned();
+    let mut marker = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.path().join("owner.json"))?;
+    serde_json::to_writer(
+        &mut marker,
+        &TemporaryOwner {
+            project_id: project.project_id,
+            name,
+        },
+    )?;
+    marker.sync_all()?;
+    File::open(directory.path())?.sync_all()?;
+    Ok(TemporaryDirectory {
+        directory,
+        _lease: Some(lease),
+    })
+}
+
+#[derive(Serialize)]
+pub struct TemporaryRecovery {
+    pub name: String,
+    pub action: &'static str,
+}
+
+pub(crate) fn recover_temporary(
+    project: &Project,
+    apply: bool,
+    active_provider: bool,
+) -> Result<Vec<TemporaryRecovery>> {
+    let root = project.temporary_root();
+    private_directory(&root, false)?;
+    let mut result = Vec::new();
+    for entry in fs::read_dir(&root)
+        .map_err(|_| invalid("Cannot inventory private temporary directories."))?
+    {
+        let entry = entry.map_err(|_| invalid("Cannot inspect project temporary entry."))?;
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .filter(|name| name.starts_with("af-tmp-"))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let action = if private_directory(&path, false).is_err() {
+            "unverified"
+        } else if active_provider {
+            "retained_active_provider"
+        } else {
+            let marker = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path.join("owner.json"))
+                .ok()
+                .filter(|file| {
+                    file.metadata().is_ok_and(|info| {
+                        info.is_file()
+                            && info.uid() == owner()
+                            && info.mode() & 0o077 == 0
+                            && info.nlink() == 1
+                            && info.len() <= 4096
+                    })
+                })
+                .and_then(|file| {
+                    serde_json::from_reader::<_, TemporaryOwner>(file.take(4097)).ok()
+                });
+            if !marker.is_some_and(|marker| {
+                marker.project_id == project.project_id && marker.name == name
+            }) {
+                "unverified"
+            } else {
+                match crate::execution::registry::exclusive_lock(&path.join("temp.lock")) {
+                    Ok(_lease) if apply => {
+                        if fs::remove_dir_all(&path).is_ok() {
+                            "removed"
+                        } else {
+                            "retained"
+                        }
+                    }
+                    Ok(_lease) => "would_remove",
+                    Err(error) if error.code == ErrorCode::Busy => "active",
+                    Err(_) => "unverified",
+                }
+            }
+        };
+        result.push(TemporaryRecovery { name, action });
+    }
+    Ok(result)
 }
 
 /// Resolve the canonical invocation directory's binding. Only initialization may
@@ -61,6 +185,25 @@ pub async fn resolve(
     config: &Config,
     initialize: bool,
 ) -> Result<Project> {
+    resolve_inner(invocation, selected, config, initialize, None).await
+}
+
+pub(crate) async fn resolve_migration(
+    invocation: &Path,
+    selected: &Path,
+    config: &Config,
+    id: Uuid,
+) -> Result<Project> {
+    resolve_inner(invocation, Some(selected), config, true, Some(id)).await
+}
+
+async fn resolve_inner(
+    invocation: &Path,
+    selected: Option<&Path>,
+    config: &Config,
+    initialize: bool,
+    migration_id: Option<Uuid>,
+) -> Result<Project> {
     let invocation = canonical_directory(invocation)?;
     if contains_state(&invocation) {
         return Err(invalid(
@@ -68,6 +211,13 @@ pub async fn resolve(
         ));
     }
     let state_root = invocation.join(STATE_NAME);
+    if migration_id.is_none()
+        && fs::symlink_metadata(state_root.join("migration.pending.json")).is_ok()
+    {
+        return Err(invalid(
+            "Project migration is incomplete. Resume the explicit migration before using this project.",
+        ));
+    }
     let existing = read_binding(&state_root)?;
     if existing.is_none() && !initialize {
         return Err(invalid(
@@ -126,6 +276,7 @@ pub async fn resolve(
             if project.invocation_directory != invocation
                 || project.repository != repository
                 || project.git_common_dir != git_common_dir
+                || migration_id.is_some_and(|id| id != project.project_id)
             {
                 return Err(invalid(
                     "Project binding differs from the selected invocation directory or Git checkout.",
@@ -135,7 +286,7 @@ pub async fn resolve(
         }
         None => Project {
             schema_version: 1,
-            project_id: Uuid::new_v4(),
+            project_id: migration_id.unwrap_or_else(Uuid::new_v4),
             invocation_directory: invocation,
             state_root,
             repository,
@@ -423,7 +574,7 @@ fn owner() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn private_directory(path: &Path, create: bool) -> Result<()> {
+pub(crate) fn private_directory(path: &Path, create: bool) -> Result<()> {
     if create {
         match DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => {}
@@ -445,3 +596,7 @@ fn private_directory(path: &Path, create: bool) -> Result<()> {
 fn invalid(message: &'static str) -> Error {
     Error::new(ErrorCode::InvalidWorkspace, message)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/project.rs"]
+mod tests;

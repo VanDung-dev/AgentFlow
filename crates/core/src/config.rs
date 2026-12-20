@@ -15,6 +15,7 @@ const MAX_POLICY_BYTES: u64 = 64 * 1024;
 pub struct Config {
     #[serde(skip)]
     pub project: Option<crate::project::Project>,
+    pub evidence: crate::evidence::Policy,
     pub discovery: DiscoveryPolicy,
     pub docker: DockerPolicy,
     pub git: GitPolicy,
@@ -318,6 +319,7 @@ impl Config {
             ));
         }
         config.execution.validate()?;
+        config.evidence.validate()?;
         config.validate_resources()?;
         if let Some(policy) = &config.quality {
             policy.validate()?;

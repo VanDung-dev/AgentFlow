@@ -154,6 +154,8 @@ async fn execute(
             test_script: script,
             priority: 50,
             expected_revision: Some(&source.revision),
+            task: None,
+            attempt: None,
         },
     )
     .await?;
@@ -552,6 +554,22 @@ impl<'a> Context<'a> {
                     }
                 }
                 gates[Gate::FinalApproval as usize] = approval;
+            }
+        }
+        if self.config.project.is_some() {
+            for gate in &mut gates {
+                if gate.required
+                    && gate.status == Outcome::Passed
+                    && let Some(run) = &gate.execution_run
+                    && !Uuid::parse_str(run)
+                        .ok()
+                        .and_then(|id| crate::evidence::required_verified(self.config, id).ok())
+                        .unwrap_or(false)
+                {
+                    gate.status = Outcome::Unavailable;
+                    gate.reason =
+                        Some("Required durable evidence is missing or failed verification.".into());
+                }
             }
         }
         let eligible = assessment.as_ref().is_some_and(|value| value.finished)

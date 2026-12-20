@@ -17,7 +17,7 @@ use crate::{
 
 pub const MAX_WORKTREES_PER_REQUEST: u16 = 32;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Session {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,7 +34,7 @@ pub struct Session {
     pub worktrees: Vec<Workspace>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Workspace {
     pub worker_id: String,
     pub branch: String,
@@ -42,7 +42,7 @@ pub struct Workspace {
     pub state: WorkspaceState,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceState {
     Planned,
@@ -415,7 +415,7 @@ async fn prepare(
     Ok(())
 }
 
-fn persist(directory: &Path, session: &Session) -> Result<()> {
+pub(crate) fn persist(directory: &Path, session: &Session) -> Result<()> {
     let save = || -> std::io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer_pretty(file.as_file_mut(), session)?;

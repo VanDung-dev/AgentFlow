@@ -47,7 +47,7 @@ fn priority() -> u8 {
 }
 
 impl Plan {
-    pub(super) fn load(path: &Path) -> Result<Self> {
+    pub(super) fn load(path: &Path) -> Result<(Self, String)> {
         const LIMIT: u64 = 128 * 1024;
         if !fs::metadata(path).is_ok_and(|info| info.is_file() && info.len() <= LIMIT) {
             return Err(invalid(
@@ -64,7 +64,7 @@ impl Plan {
         let plan: Self = toml::from_str(&buffer)
             .map_err(|_| invalid("Invalid task-plan TOML or unsupported field."))?;
         plan.check()?;
-        Ok(plan)
+        Ok((plan, buffer))
     }
 
     fn check(&self) -> Result<()> {

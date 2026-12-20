@@ -16,7 +16,7 @@ use super::{RunIdentity, registry::Resource};
 pub(super) struct Docker {
     program: PathBuf,
     endpoint: String,
-    config: tempfile::TempDir,
+    config: crate::project::TemporaryDirectory,
     deadline: Duration,
     pub engine: Engine,
 }
@@ -484,6 +484,158 @@ impl Docker {
             .await
     }
 
+    pub async fn execute_captured(
+        &self,
+        id: &str,
+        deadline: Duration,
+        limit: u64,
+        captured: &mut process::BoundedOutput,
+    ) -> Result<i32> {
+        let mut command = self.command();
+        command.args(["container", "start", "--attach", "--", id]);
+        let status = process::bounded_output(&mut command, deadline, limit, captured)
+            .await
+            .map_err(|error| match error {
+                process::Failure::Timeout => Error::new(
+                    ErrorCode::Timeout,
+                    "Container execution exceeded its deadline.",
+                ),
+                _ => unavailable("Could not capture attached container output."),
+            })?;
+        let observed = self.inspect("container", id).await?;
+        let state = observed.container_state()?;
+        if state.running || state.status != "exited" || status.code() != Some(state.exit_code) {
+            return Err(unsafe_resource(
+                "Attached container exit and inspected state did not agree.",
+            ));
+        }
+        captured.complete = true;
+        Ok(state.exit_code)
+    }
+
+    pub async fn artifact(
+        &self,
+        id: &str,
+        directory: &str,
+        relative: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        if !valid_id("container", id) {
+            return Err(unsafe_resource("Invalid artifact container identity."));
+        }
+        let mut path = format!("/{directory}");
+        let parts: Vec<_> = relative.split('/').collect();
+        // Inspect each component before requesting a single file. The container
+        // is stopped and owned, so path resolution cannot change through its code.
+        self.artifact_stat(id, &path, true, limit).await?;
+        for (index, part) in parts.iter().enumerate() {
+            path.push('/');
+            path.push_str(part);
+            self.artifact_stat(id, &path, index + 1 != parts.len(), limit)
+                .await?;
+        }
+        let mut command = self.command();
+        command.args(["container", "cp", "--", &format!("{id}:{path}"), "-"]);
+        let raw = process::output(
+            &mut command,
+            self.deadline,
+            limit.saturating_add(64 * 1024),
+            None,
+        )
+        .await
+        .map_err(|_| {
+            unsafe_resource("Declared artifact is unavailable or exceeds the copy bound.")
+        })?;
+        let mut archive = tar::Archive::new(raw.as_slice());
+        let mut entries = archive
+            .entries()
+            .map_err(|_| unsafe_resource("Invalid artifact archive."))?;
+        let mut entry = entries
+            .next()
+            .ok_or_else(|| unsafe_resource("Artifact archive is empty."))?
+            .map_err(|_| unsafe_resource("Invalid artifact entry."))?;
+        if !entry.header().entry_type().is_file()
+            || entry.size() > limit
+            || entry.path().ok().as_deref()
+                != Some(std::path::Path::new(
+                    parts.last().expect("artifact filename"),
+                ))
+        {
+            return Err(unsafe_resource(
+                "Artifact archive is not the requested bounded regular file.",
+            ));
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes)
+            .map_err(|_| unsafe_resource("Could not read artifact."))?;
+        if entries.next().is_some() {
+            return Err(unsafe_resource(
+                "Artifact archive includes unexpected entries.",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn artifact_stat(&self, id: &str, path: &str, directory: bool, limit: u64) -> Result<()> {
+        let curl = process::executable("curl").ok_or_else(|| {
+            unavailable("Artifact path verification requires curl with local Unix socket support.")
+        })?;
+        let socket = self.endpoint.strip_prefix("unix://").ok_or_else(|| {
+            unsafe_resource("Artifact collection requires the local Unix Docker endpoint.")
+        })?;
+        let escaped = path
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect::<String>();
+        let url = format!("http://localhost/containers/{id}/archive?path={escaped}");
+        let mut command = Command::new(curl);
+        command.env_clear().args([
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--head",
+            "--unix-socket",
+            socket,
+            &url,
+        ]);
+        let raw = process::output(&mut command, self.deadline, 64 * 1024, None)
+            .await
+            .map_err(|_| unsafe_resource("Declared artifact path is unavailable."))?;
+        let headers = std::str::from_utf8(&raw)
+            .map_err(|_| unsafe_resource("Invalid artifact path metadata."))?;
+        let encoded = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("X-Docker-Container-Path-Stat"))
+            .map(|(_, value)| value.trim())
+            .ok_or_else(|| unsafe_resource("Docker did not provide artifact path metadata."))?;
+        let decoded = decode_base64(encoded)
+            .ok_or_else(|| unsafe_resource("Invalid artifact path metadata encoding."))?;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PathStat {
+            size: u64,
+            mode: u32,
+            link_target: String,
+        }
+        let stat: PathStat = serde_json::from_slice(&decoded)
+            .map_err(|_| unsafe_resource("Invalid artifact path metadata."))?;
+        // Go os.FileMode type bits, as returned by the Docker archive API.
+        const DIRECTORY: u32 = 1 << 31;
+        const TYPES: u32 =
+            DIRECTORY | (1 << 27) | (1 << 26) | (1 << 25) | (1 << 24) | (1 << 21) | (1 << 19);
+        if !stat.link_target.is_empty()
+            || stat.mode & TYPES != if directory { DIRECTORY } else { 0 }
+            || (!directory && stat.size > limit)
+        {
+            return Err(unsafe_resource(
+                "Artifact path is a symlink, special file, or exceeds the size bound.",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn commit(
         &self,
         run: &RunIdentity,
@@ -539,6 +691,47 @@ pub(super) struct ContainerPlan<'a> {
 
 pub(super) fn test_read_only(policy: &ExecutionPolicy) -> bool {
     policy.test_filesystem == TestFilesystem::ReadOnly
+}
+
+fn decode_base64(value: &str) -> Option<Vec<u8>> {
+    fn sextet(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    if !value.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut output = Vec::with_capacity(value.len() / 4 * 3);
+    let chunks = value.as_bytes().chunks_exact(4);
+    let count = chunks.len();
+    for (index, chunk) in chunks.enumerate() {
+        let a = sextet(chunk[0])?;
+        let b = sextet(chunk[1])?;
+        output.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' || index + 1 != count {
+                return None;
+            }
+            continue;
+        }
+        let c = sextet(chunk[2])?;
+        output.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if index + 1 != count {
+                return None;
+            }
+            continue;
+        }
+        let d = sextet(chunk[3])?;
+        output.push((c << 6) | d);
+    }
+    Some(output)
 }
 
 impl Object {

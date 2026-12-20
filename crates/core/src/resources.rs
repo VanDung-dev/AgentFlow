@@ -146,14 +146,27 @@ impl Reservation {
             snapshot_mib,
             ..
         } = config.execution;
+        let evidence_memory = if config.project.is_some() {
+            3 * u64::from(config.evidence.max_artifact_mib) * MIB
+                + 2 * u64::from(config.evidence.max_log_kib) * 1024
+        } else {
+            0
+        };
+        let evidence_storage = if config.project.is_some() {
+            u64::from(config.evidence.max_run_mib) * MIB
+        } else {
+            0
+        };
         Self {
             priority,
             cpu_millis: u64::from(cpu_millis),
             // Includes both archive buffers and packaging overhead in the invoking process.
-            memory_bytes: (u64::from(memory_mib) + 4 * u64::from(snapshot_mib)) * MIB,
+            memory_bytes: (u64::from(memory_mib) + 4 * u64::from(snapshot_mib)) * MIB
+                + evidence_memory,
             storage_bytes: (u64::from(config.storage.estimated_workload_mib)
                 + u64::from(snapshot_mib))
-                * MIB,
+                * MIB
+                + evidence_storage,
         }
     }
 }

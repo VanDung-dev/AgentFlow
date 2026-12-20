@@ -30,6 +30,7 @@ pub(super) struct Payload {
     pub directory: String,
     pub test_script_path: String,
     pub test_script_digest: String,
+    pub build_script_digest: String,
     pub tar: File,
 }
 
@@ -221,7 +222,7 @@ pub(super) async fn prepare(
     let raw = git.archive(&source.revision, limit).await?;
     let directory = format!("af-src-{}", uuid::Uuid::new_v4().simple());
     let test_script_path = format!("/{directory}-test.sh");
-    let (tar, digest, test_script_digest) = package(
+    let (tar, digest, test_script_digest, build_script_digest) = package(
         raw,
         &directory,
         &test_script_path,
@@ -234,6 +235,7 @@ pub(super) async fn prepare(
         directory,
         test_script_path,
         test_script_digest,
+        build_script_digest,
         tar,
     })
 }
@@ -245,7 +247,7 @@ fn package(
     scripts: [&str; 2],
     limit: u64,
     project: Option<&crate::project::Project>,
-) -> Result<(File, String, String)> {
+) -> Result<(File, String, String, String)> {
     let fail = |_| invalid("Could not package the committed source snapshot.");
     let mut input = tar::Archive::new(Cursor::new(raw));
     let mut output = tar::Builder::new(Vec::new());
@@ -261,6 +263,7 @@ fn package(
     let remaining = scripts.map(PathBuf::from);
     let mut wanted = [false; 2];
     let mut test_script = Vec::new();
+    let mut build_digest = String::new();
     for entry in input.entries().map_err(fail)? {
         let mut entry = entry.map_err(fail)?;
         let kind = entry.header().entry_type();
@@ -291,8 +294,18 @@ fn package(
                     return Err(invalid("The committed test script exceeds one MiB."));
                 }
                 entry.read_to_end(&mut test_script).map_err(fail)?;
+                if path == remaining[0] {
+                    build_digest = sha256(&test_script);
+                }
                 output
                     .append_data(&mut header, &destination, test_script.as_slice())
+                    .map_err(fail)?;
+            } else if path == remaining[0] {
+                let mut build_script = Vec::new();
+                entry.read_to_end(&mut build_script).map_err(fail)?;
+                build_digest = sha256(&build_script);
+                output
+                    .append_data(&mut header, &destination, build_script.as_slice())
                     .map_err(fail)?;
             } else {
                 output
@@ -357,7 +370,7 @@ fn package(
     .map_err(fail)?;
     file.write_all(&archive).map_err(fail)?;
     file.rewind().map_err(fail)?;
-    Ok((file, sha256(&archive), sha256(&test_script)))
+    Ok((file, sha256(&archive), sha256(&test_script), build_digest))
 }
 
 pub(super) fn verify_test_script(archive: &[u8], expected_digest: &str) -> Result<()> {

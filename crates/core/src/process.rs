@@ -66,6 +66,80 @@ pub(crate) async fn output(
     Ok(output)
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub started: bool,
+    pub complete: bool,
+}
+
+pub(crate) async fn bounded_output(
+    command: &mut Command,
+    deadline: Duration,
+    limit: u64,
+    captured: &mut BoundedOutput,
+) -> Result<ExitStatus, Failure> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|_| Failure::Io)?;
+    captured.started = true;
+    let stdout = child.stdout.take().ok_or(Failure::Io)?;
+    let stderr = child.stderr.take().ok_or(Failure::Io)?;
+    async fn drain(
+        mut stream: impl tokio::io::AsyncRead + Unpin,
+        buffer: &mut Vec<u8>,
+        limit: u64,
+        truncated: &mut bool,
+    ) -> io::Result<()> {
+        let mut bytes = [0; 8192];
+        loop {
+            let n = stream.read(&mut bytes).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            let remaining = limit.saturating_sub(buffer.len() as u64) as usize;
+            let kept = n.min(remaining);
+            buffer.extend_from_slice(&bytes[..kept]);
+            *truncated |= kept < n;
+        }
+    }
+    let result = timeout(deadline, async {
+        tokio::join!(
+            drain(
+                stdout,
+                &mut captured.stdout,
+                limit,
+                &mut captured.stdout_truncated
+            ),
+            drain(
+                stderr,
+                &mut captured.stderr,
+                limit,
+                &mut captured.stderr_truncated
+            ),
+            child.wait()
+        )
+    })
+    .await;
+    match result {
+        Ok((Ok(()), Ok(()), Ok(status))) => Ok(status),
+        _ => {
+            let _ = child.kill().await;
+            Err(if result.is_err() {
+                Failure::Timeout
+            } else {
+                Failure::Io
+            })
+        }
+    }
+}
+
 pub(crate) fn executable(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|directory| directory.is_absolute())

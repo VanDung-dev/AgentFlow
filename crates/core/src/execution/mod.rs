@@ -29,6 +29,10 @@ use self::{
 pub struct RunReport {
     pub schema_version: u32,
     pub run_id: String,
+    pub state_root: std::path::PathBuf,
+    pub project_id: String,
+    pub evidence_manifest: Option<std::path::PathBuf>,
+    pub evidence_files: Vec<crate::evidence::Reference>,
     pub engine_version: String,
     pub engine_architecture: String,
     pub source_commit: String,
@@ -87,6 +91,8 @@ pub struct Evidence {
     pub image_id: Option<String>,
     pub script_sha256: Option<String>,
     pub logs: &'static str,
+    #[serde(skip)]
+    capture: Option<crate::process::BoundedOutput>,
 }
 
 impl Evidence {
@@ -100,6 +106,7 @@ impl Evidence {
             image_id: None,
             script_sha256: None,
             logs: "discarded_by_policy",
+            capture: None,
         }
     }
 }
@@ -138,6 +145,8 @@ pub struct RunRequest<'a> {
     pub test_script: &'a str,
     pub priority: u8,
     pub expected_revision: Option<&'a str>,
+    pub task: Option<&'a str>,
+    pub attempt: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -212,6 +221,13 @@ pub(crate) async fn run_controlled(
 ) -> Result<RunReport> {
     config.execution.validate()?;
     config.validate_resources()?;
+    config.evidence.validate()?;
+    if config.project.is_none() && !config.evidence.artifacts.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "Declared durable artifacts require a project-local state context.",
+        ));
+    }
     if request.priority > 100 {
         return Err(Error::new(
             ErrorCode::InvalidArguments,
@@ -328,6 +344,10 @@ pub(crate) async fn run_controlled(
     let mut report = RunReport {
         schema_version: 1,
         run_id: identity.run.clone(),
+        state_root: state.clone(),
+        project_id: identity.project.clone(),
+        evidence_manifest: None,
+        evidence_files: Vec::new(),
         engine_version: docker.engine.server_version.clone(),
         engine_architecture: docker.engine.architecture.clone(),
         source_commit: source.revision.clone(),
@@ -341,29 +361,52 @@ pub(crate) async fn run_controlled(
         failure: None,
         cleanup: Vec::new(),
     };
+    let (mut stored, reserve_failure) = match crate::evidence::Store::reserve(
+        &mut registry,
+        config,
+        crate::evidence::Reservation {
+            run: id,
+            session: source.session.session_id,
+            worker: request.worker,
+            branch: &source.branch,
+            task: request.task,
+            attempt: request.attempt,
+        },
+    ) {
+        Ok(store) => (store, None),
+        Err(error) => (None, Some(error)),
+    };
+    let mut source_directory = None;
     let runtime = Runtime {
         docker: &docker,
         registry: &registry,
         policy: &config.execution,
         run: &identity,
         stage,
+        capture_limit: stored.as_ref().map(|store| store.policy().log_limit()),
     };
-    let result = tokio::select! {
-        biased;
-        signal = tokio::signal::ctrl_c() => Err(if signal.is_ok() {
-            Error::new(ErrorCode::Cancelled, "Managed execution was interrupted.")
-        } else {
-            Error::new(ErrorCode::Io, "Could not install the managed execution interrupt handler.")
-        }),
-        () = cancelled => Err(Error::new(ErrorCode::Cancelled, "Managed execution was cancelled.")),
-        result = monitor.supervise(&mut supervisor, &identity, initial) => result,
-        result = async {
-            let payload = snapshot::prepare(&source, scripts, config.git_timeout(),
-                u64::from(config.execution.snapshot_mib) * 1024 * 1024).await?;
-            registry.set_snapshot(&identity, &payload.digest)?;
-            report.snapshot_sha256.clone_from(&payload.digest);
-            runtime.execute(payload, &mut report).await
-        } => result,
+    let result = if let Some(error) = reserve_failure {
+        Err(error)
+    } else {
+        tokio::select! {
+            biased;
+            signal = tokio::signal::ctrl_c() => Err(if signal.is_ok() {
+                Error::new(ErrorCode::Cancelled, "Managed execution was interrupted.")
+            } else {
+                Error::new(ErrorCode::Io, "Could not install the managed execution interrupt handler.")
+            }),
+            () = cancelled => Err(Error::new(ErrorCode::Cancelled, "Managed execution was cancelled.")),
+            result = monitor.supervise(&mut supervisor, &identity, initial) => result,
+            result = async {
+                let payload = snapshot::prepare(&source, scripts, config.git_timeout(),
+                    u64::from(config.execution.snapshot_mib) * 1024 * 1024).await?;
+                source_directory=Some(payload.directory.clone());
+                report.build.script_sha256=Some(payload.build_script_digest.clone());
+                registry.set_snapshot(&identity, &payload.digest)?;
+                report.snapshot_sha256.clone_from(&payload.digest);
+                runtime.execute(payload, &mut report).await
+            } => result,
+        }
     };
     let result = result.and_then(|()| monitor::check_cancel(&registry, &identity));
     if let Err(error) = result {
@@ -376,6 +419,27 @@ pub(crate) async fn run_controlled(
             evidence.status = failure_status(&error);
         }
         report.failure = Some(error);
+    }
+    let mut stopped = HashSet::new();
+    if let Some(store) = &mut stored {
+        for (phase, evidence) in [("build", &mut report.build), ("test", &mut report.test)] {
+            if let Err(error) = capture_phase(
+                &docker,
+                &mut registry,
+                &identity,
+                store,
+                (phase, evidence),
+                source_directory.as_deref(),
+                &mut stopped,
+            )
+            .await
+            {
+                if evidence.status == Status::Passed {
+                    evidence.status = Status::Unavailable;
+                }
+                report.failure.get_or_insert(error);
+            }
+        }
     }
     let updates = (|| {
         registry.evidence(&identity, "build", &report.build)?;
@@ -406,7 +470,18 @@ pub(crate) async fn run_controlled(
         report.failure.get_or_insert(error);
     }
     match cleanup {
-        Ok(entries) => report.cleanup = entries,
+        Ok(mut entries) => {
+            for entry in &mut entries {
+                if entry
+                    .resource_id
+                    .as_ref()
+                    .is_some_and(|id| stopped.contains(id))
+                {
+                    entry.stopped = true;
+                }
+            }
+            report.cleanup = entries;
+        }
         Err(error) => {
             report.failure.get_or_insert(error);
         }
@@ -414,7 +489,179 @@ pub(crate) async fn run_controlled(
     if let Err(error) = registry.release(&identity) {
         report.failure.get_or_insert(error);
     }
+    if let Some(store) = &mut stored {
+        report.evidence_manifest = Some(store.manifest_path());
+        if let Err(error) = store.manifest(&mut registry, &report) {
+            report.evidence_manifest = None;
+            report.failure.get_or_insert(error);
+            for (phase, evidence) in [("build", &mut report.build), ("test", &mut report.test)] {
+                if evidence.status == Status::Passed {
+                    evidence.status = Status::Unavailable;
+                }
+                let _ = registry.evidence(&identity, phase, evidence);
+            }
+            let _ = store.unavailable(
+                &mut registry,
+                "manifest".into(),
+                "application/json",
+                true,
+                "Run manifest could not be published or recorded.",
+            );
+        }
+        report.evidence_files = store.files();
+    }
     Ok(report)
+}
+
+async fn capture_phase(
+    docker: &Docker,
+    registry: &mut Registry,
+    run: &RunIdentity,
+    store: &mut crate::evidence::Store,
+    phase_evidence: (&str, &mut Evidence),
+    directory: Option<&str>,
+    stopped: &mut HashSet<String>,
+) -> Result<()> {
+    let (phase, evidence) = phase_evidence;
+    let policy = store.policy().clone();
+    let capture = async {
+        let id = evidence
+            .container_id
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorCode::Io, "Phase did not create a container."))?;
+        let resource = registry
+            .resources(run)?
+            .into_iter()
+            .find(|resource| {
+                resource.kind == "container"
+                    && resource.role == phase
+                    && resource.id.as_ref() == Some(id)
+            })
+            .ok_or_else(|| {
+                docker::unsafe_resource("Container has no matching evidence ownership record.")
+            })?;
+        let object = docker.inspect("container", id).await?;
+        object.owned(run, &resource)?;
+        if !object.disposable_container() {
+            return Err(docker::unsafe_resource(
+                "Cannot capture output from a container with unexpected isolation metadata.",
+            ));
+        }
+        if object.container_state()?.running {
+            docker
+                .run(&["container", "stop", "--timeout", "2", "--", id])
+                .await?;
+            let object = docker.inspect("container", id).await?;
+            object.owned(run, &resource)?;
+            if !object.inactive()? {
+                return Err(docker::unsafe_resource(
+                    "Evidence container could not be stopped safely.",
+                ));
+            }
+            registry.cleanup(run, &resource, "stopped", false)?;
+            stopped.insert(id.clone());
+        }
+        Ok(id.clone())
+    }
+    .await;
+    let mut failure = None;
+    let executed = evidence.status != Status::Skipped && evidence.container_id.is_some();
+    match (&capture, evidence.capture.take()) {
+        (Ok(_), Some(output))
+            if output.started
+                && (output.complete
+                    || matches!(evidence.status, Status::Cancelled | Status::TimedOut)) =>
+        {
+            let truncated = output.stdout_truncated || output.stderr_truncated || !output.complete;
+            if let Err(error) = store.log(registry, phase, &output) {
+                evidence.logs = "unavailable";
+                store.unavailable(
+                    registry,
+                    format!("{phase}_log"),
+                    "text/plain",
+                    policy.require_logs,
+                    "Captured log could not be published.",
+                )?;
+                if policy.require_logs && executed {
+                    failure = Some(error);
+                }
+            } else {
+                evidence.logs = if truncated { "truncated" } else { "available" };
+            }
+        }
+        (Ok(_), _) => {
+            evidence.logs = "unavailable";
+            store.unavailable(
+                registry,
+                format!("{phase}_log"),
+                "text/plain",
+                policy.require_logs,
+                "Attached container output was not available.",
+            )?;
+            if policy.require_logs && executed {
+                failure = Some(Error::new(
+                    ErrorCode::Io,
+                    "Required container log capture was unavailable.",
+                ));
+            }
+        }
+        (Err(error), _) => {
+            evidence.logs = "unavailable";
+            store.unavailable(
+                registry,
+                format!("{phase}_log"),
+                "text/plain",
+                policy.require_logs,
+                &error.message,
+            )?;
+            if policy.require_logs && executed {
+                failure = Some(Error::new(
+                    ErrorCode::Io,
+                    "Required container log capture was unavailable.",
+                ));
+            }
+        }
+    }
+    for artifact in policy
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.phase == phase)
+    {
+        let result = if let (Ok(id), Some(directory)) = (&capture, directory) {
+            match docker
+                .artifact(id, directory, &artifact.path, policy.artifact_limit())
+                .await
+            {
+                Ok(bytes) => store.artifact(registry, artifact, bytes),
+                Err(error) => Err(error),
+            }
+        } else {
+            Err(Error::new(
+                ErrorCode::Io,
+                "Artifact phase did not supply a verified container.",
+            ))
+        };
+        if let Err(error) = result {
+            store.unavailable(
+                registry,
+                format!("artifact:{}", artifact.name),
+                "unavailable",
+                artifact.required,
+                &error.message,
+            )?;
+            if artifact.required && executed {
+                failure.get_or_insert(error);
+            }
+        } else if matches!(result, Ok(false)) && artifact.required && executed {
+            failure.get_or_insert_with(|| {
+                Error::new(
+                    ErrorCode::Io,
+                    "Required structured test report format is unavailable.",
+                )
+            });
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 struct Runtime<'a> {
@@ -423,6 +670,7 @@ struct Runtime<'a> {
     policy: &'a ExecutionPolicy,
     run: &'a RunIdentity,
     stage: &'a dyn Fn(Phase) -> Result<()>,
+    capture_limit: Option<u64>,
 }
 
 impl Runtime<'_> {
@@ -548,10 +796,17 @@ impl Runtime<'_> {
     async fn validate(&self, id: &str, evidence: &mut Evidence) -> Result<()> {
         monitor::check_cancel(self.registry, self.run)?;
         let started = Instant::now();
-        let exit = self
-            .docker
-            .execute(id, Duration::from_secs(self.policy.timeout_seconds))
-            .await;
+        let deadline = Duration::from_secs(self.policy.timeout_seconds);
+        let exit = if let Some(limit) = self.capture_limit {
+            let captured = evidence
+                .capture
+                .insert(crate::process::BoundedOutput::default());
+            self.docker
+                .execute_captured(id, deadline, limit, captured)
+                .await
+        } else {
+            self.docker.execute(id, deadline).await
+        };
         evidence.elapsed_ms = Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
         let exit = exit?;
         monitor::check_cancel(self.registry, self.run)?;

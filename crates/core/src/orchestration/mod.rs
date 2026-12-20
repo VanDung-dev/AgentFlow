@@ -75,7 +75,7 @@ pub async fn run(
             "Use --allow-remote-inference to authorize sending the task and accessible source to the selected provider.",
         ));
     }
-    let plan = Plan::load(plan_file)?;
+    let (plan, plan_snapshot) = Plan::load(plan_file)?;
     let session = snapshot::read_session(manifest)?;
     crate::project::validate_session(config, &session)?;
     if plan.tasks.iter().any(|task| {
@@ -124,6 +124,9 @@ pub async fn run(
         &snapshot::sha256(&encoded),
         settings.selected.name(),
     )?;
+    if let Some(project) = &config.project {
+        crate::evidence::save_plan(project, session.session_id, plan_snapshot.as_bytes())?;
+    }
     store.reconcile_interrupted(true)?;
     if store
         .report()?
@@ -141,6 +144,10 @@ pub async fn run(
     if let Some(path) = credential
         && let Ok(path) = path.canonicalize()
         && (path.starts_with(&session.repository)
+            || config
+                .project
+                .as_ref()
+                .is_some_and(|project| path.starts_with(&project.state_root))
             || session
                 .worktrees
                 .iter()
@@ -481,6 +488,8 @@ impl Controller<'_> {
                 test_script: &self.plan.validation.test_script,
                 priority: task.priority,
                 expected_revision: Some(&revision),
+                task: Some(&task.id),
+                attempt: Some(store.load(&task.id)?.validation_attempts.saturating_add(1)),
             },
             cancelled(cancel.clone()),
             &stage,

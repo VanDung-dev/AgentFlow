@@ -175,13 +175,14 @@ impl Codex {
         let mut command = self.command(home);
         command.args(["sandbox", "--permission-profile", "agentflow", "--include-managed-config", "--cd"])
             .arg(view).args(["--", "/bin/sh", "-c",
-                "set -eu; /bin/cat \"$1\" >/dev/null; if /bin/cat \"$2\" >/dev/null 2>&1; then exit 11; fi; if (: > \"$3\") 2>/dev/null; then exit 12; fi",
+                "set -eu; /bin/cat \"$1\" >/dev/null; if /bin/cat \"$2\" >/dev/null 2>&1; then exit 11; fi; if (: > \"$3\") 2>/dev/null; then exit 12; fi; if [ -n \"$4\" ] && /bin/cat \"$4\" >/dev/null 2>&1; then exit 13; fi",
                 "agentflow-sandbox"])
-            .arg(&visible).arg(&hidden).arg(view.join(".agentflow-unexpected-write"));
+            .arg(&visible).arg(&hidden).arg(view.join(".agentflow-unexpected-write"))
+            .arg(config.project.as_ref().map(|project| project.state_root.join("project.json")).unwrap_or_default());
         let result = process::capture(command, config.probe_timeout()).await;
         fs::remove_file(&visible)
             .map_err(|_| unavailable("Could not clear the private Codex probe marker."))?;
-        result.map_err(|_| unavailable("Codex sandbox could not prove workspace read access, workspace write denial, and private-home read denial."))?;
+        result.map_err(|_| unavailable("Codex sandbox could not prove workspace read access, workspace write denial, private-home and project-state read denial."))?;
 
         let mut mcp = self.command(home);
         mcp.args(["mcp", "list", "--json"]).current_dir(view);
@@ -230,7 +231,7 @@ impl Codex {
         }
         let schema = home.path.join("result.schema.json");
         private_write(&schema, EDITS_SCHEMA.as_bytes())?;
-        let mut input = tempfile::tempfile()
+        let mut input = tempfile::tempfile_in(&home.temporary)
             .map_err(|_| unavailable("Could not initialize private Codex input."))?;
         input
             .write_all(job.packet)
