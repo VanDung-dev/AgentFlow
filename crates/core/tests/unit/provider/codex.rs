@@ -28,8 +28,7 @@ fn accepts_completed_events_and_rejects_failed_or_incomplete_turns() {
     let open = "{\"type\":\"thread.started\",\"thread_id\":\"a5e79f9e-cede-4a3f-8ab8-a16049ecf062\"}\n{\"type\":\"turn.started\"}\n";
     let item = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"edits\\\":[]}\"}}\n";
     assert!(
-        parse_events(format!("{open}{item}{{\"type\":\"turn.completed\"}}\n").as_bytes())
-            .is_ok()
+        parse_events(format!("{open}{item}{{\"type\":\"turn.completed\"}}\n").as_bytes()).is_ok()
     );
     assert!(parse_events(format!("{open}{item}").as_bytes()).is_err());
     assert!(

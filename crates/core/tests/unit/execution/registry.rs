@@ -44,8 +44,7 @@ fn concurrent_admission_respects_budget_and_critical_pressure_targets_low_priori
     let fixture = tempfile::tempdir().unwrap();
     let state = fixture.path().join("state");
     let source = source();
-    let config =
-        Config::parse("[resources]\nmax_workloads=8\ncpu_budget_millis=2000\n").unwrap();
+    let config = Config::parse("[resources]\nmax_workloads=8\ncpu_budget_millis=2000\n").unwrap();
     let mut registry = Registry::open(Some(&state), true).unwrap();
     let report = registry
         .observe("test-engine", healthy(now_ms()), &config)
@@ -144,13 +143,7 @@ async fn contention_preserves_reservations_and_applies_each_pressure_limit() {
                         let mut registry = Registry::open(Some(state), false).unwrap();
                         let mut run = identity(source, index);
                         run.engine = axis.to_owned();
-                        registry.register(
-                            source,
-                            run,
-                            config,
-                            Reservation::new(config, 50),
-                            report,
-                        )
+                        registry.register(source, run, config, Reservation::new(config, 50), report)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -177,10 +170,9 @@ async fn contention_preserves_reservations_and_applies_each_pressure_limit() {
         let crashed_id = Uuid::parse_str(&crashed.run).unwrap();
         let lease = registry.lease(healthy_id).unwrap();
         let pending = registry.plan(crashed, "build", "container").unwrap();
-        let view =
-            super::super::recovery::reconcile_runs(&mut registry, None, true, true, false)
-                .await
-                .unwrap();
+        let view = super::super::recovery::reconcile_runs(&mut registry, None, true, true, false)
+            .await
+            .unwrap();
         assert!(
             view.iter()
                 .any(|run| run.id == healthy_id && run.state == "active")

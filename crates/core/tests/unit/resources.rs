@@ -58,6 +58,36 @@ fn separates_cpu_memory_storage_and_missing_observations() {
 }
 
 #[test]
+fn engine_pressure_remains_visible_when_host_measurements_are_missing() {
+    let config = Config::default();
+    let mut sample = healthy(0);
+    sample.host_cpu_used_percent = None;
+    sample.host_memory_headroom_bytes = None;
+    sample.engine_container_cpu_millis = Some(4_000);
+    sample.engine_container_memory_bytes = Some(8_192 * MIB);
+
+    let (pressure, clear) = sample.decisions(&config);
+    assert_eq!(pressure.cpu, Level::Critical);
+    assert_eq!(pressure.memory, Level::Critical);
+    assert_eq!(pressure.telemetry, Level::Pressure);
+    assert!(!clear);
+}
+
+#[test]
+fn recovery_requires_memory_headroom_on_both_host_and_engine() {
+    let config = Config::default();
+    let mut sample = healthy(0);
+    sample.engine_container_memory_bytes = Some(6_400 * MIB);
+
+    let (pressure, clear) = sample.decisions(&config);
+    assert_eq!(pressure.memory, Level::Normal);
+    assert!(!clear);
+
+    sample.engine_container_memory_bytes = Some(6_000 * MIB);
+    assert!(sample.decisions(&config).1);
+}
+
+#[test]
 fn requires_clear_samples_and_limits_recovery_slots() {
     let config = Config::default();
     let mut sample = healthy(1_000);

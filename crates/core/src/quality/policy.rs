@@ -46,17 +46,7 @@ impl Policy {
             .base_image
             .strip_prefix("sha256:")
             .is_some_and(valid_revision_64)
-            || [
-                &self.build_script,
-                &self.unit_script,
-                &self.integration_script,
-                &self.regression_script,
-            ]
-            .into_iter()
-            .chain(self.static_analysis.script.iter())
-            .chain(self.security.script.iter())
-            .chain(self.protected_paths.iter())
-            .any(|path| !safe_relative(path))
+            || self.protection_paths().any(|path| !safe_relative(path))
         {
             return Err(invalid(
                 "Quality policy requires an immutable image ID and relative, non-metadata script and protection paths.",
@@ -119,6 +109,16 @@ impl Policy {
         {
             return true;
         }
+        self.protection_paths().any(|rule| {
+            let rule = rule.to_ascii_lowercase();
+            path == rule
+                || path
+                    .strip_prefix(&rule)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+    }
+
+    fn protection_paths(&self) -> impl Iterator<Item = &String> {
         [
             &self.build_script,
             &self.unit_script,
@@ -126,16 +126,9 @@ impl Policy {
             &self.regression_script,
         ]
         .into_iter()
-        .chain(self.static_analysis.script.iter())
-        .chain(self.security.script.iter())
-        .chain(self.protected_paths.iter())
-        .any(|rule| {
-            let rule = rule.to_ascii_lowercase();
-            path == rule
-                || path
-                    .strip_prefix(&rule)
-                    .is_some_and(|tail| tail.starts_with('/'))
-        })
+        .chain(&self.static_analysis.script)
+        .chain(&self.security.script)
+        .chain(&self.protected_paths)
     }
 }
 

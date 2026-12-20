@@ -3,8 +3,7 @@ use super::*;
 #[test]
 fn defaults_are_conservative_and_overrides_load() {
     let config =
-        Config::parse("[git]\ndirty_policy = 'committed_head'\n[docker]\nenabled = false")
-            .unwrap();
+        Config::parse("[git]\ndirty_policy = 'committed_head'\n[docker]\nenabled = false").unwrap();
     assert_eq!(config.git.dirty_policy, DirtyPolicy::CommittedHead);
     assert_eq!(config.git_timeout(), Duration::from_secs(60));
     assert!(!config.docker.enabled);

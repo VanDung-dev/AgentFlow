@@ -230,7 +230,9 @@ impl Sample {
             .map(|used| 100.0 * used as f64 / self.engine_cpu_millis as f64);
         let cpu = self
             .host_cpu_used_percent
-            .map(|host| host.max(engine_cpu.unwrap_or_default()));
+            .into_iter()
+            .chain(engine_cpu)
+            .reduce(f64::max);
         result.cpu = cpu.map_or(Level::Normal, |value| {
             upper(
                 value,
@@ -241,7 +243,7 @@ impl Sample {
                 ],
             )
         });
-        let available = self
+        let host_available = self
             .host_memory_headroom_bytes
             .zip(self.host_memory_bytes)
             .filter(|(_, total)| *total > 0)
@@ -254,7 +256,11 @@ impl Sample {
                 100.0 * self.engine_memory_bytes.saturating_sub(used) as f64
                     / self.engine_memory_bytes as f64
             });
-        if let Some(available) = available.map(|host| host.min(engine_available.unwrap_or(100.0))) {
+        let available = host_available
+            .into_iter()
+            .chain(engine_available)
+            .reduce(f64::min);
+        if let Some(available) = available {
             result.memory = result.memory.max(upper(
                 100.0 - available,
                 [
@@ -264,8 +270,8 @@ impl Sample {
                 ],
             ));
         }
-        if cpu.is_none()
-            || available.is_none()
+        if self.host_cpu_used_percent.is_none()
+            || host_available.is_none()
             || self.host_cpu_millis.is_none()
             || self.filesystems(config).is_none()
             || (config.storage.docker_budget_gb.is_some() && self.docker_storage_bytes.is_none())
