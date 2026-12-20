@@ -338,6 +338,7 @@ fn doctor_reports_real_host_git_and_explicitly_unavailable_docker_when_disabled(
     let report = stdout(
         fixture
             .cli()
+            .current_dir(fixture.temp.path())
             .arg("--config")
             .arg(&config)
             .args(["doctor", "--json"])
@@ -345,6 +346,17 @@ fn doctor_reports_real_host_git_and_explicitly_unavailable_docker_when_disabled(
             .unwrap(),
     );
     assert_eq!(report["schema_version"], 1);
+    assert_eq!(
+        path(&report["state_root"]),
+        fixture
+            .temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".agentflow")
+    );
+    assert_eq!(report["project_id"], Value::Null);
+    assert!(!fixture.temp.path().join(".agentflow").exists());
     assert_eq!(report["host"]["operating_system"], std::env::consts::OS);
     let utilization = &report["host"]["cpu"]["utilization_percent"];
     match utilization["status"].as_str() {
@@ -509,4 +521,288 @@ fn invalid_policy_returns_structured_error_without_echoing_input_values() {
     );
     assert_eq!(response["error"]["code"], "invalid_config");
     assert!(!response.to_string().contains("nonpublic-test-value"));
+}
+
+#[test]
+fn local_project_initialization_and_worktrees_preserve_source_and_index() {
+    let fixture = Fixture::new();
+    let invocation = fixture
+        .repo
+        .canonicalize()
+        .unwrap()
+        .join("nested [project]");
+    fs::create_dir(&invocation).unwrap();
+    fs::write(fixture.repo.join(".gitignore"), "local-user-file\n").unwrap();
+    git(&fixture.repo, &["add", ".gitignore"]);
+    git(&fixture.repo, &["commit", "-qm", "ignore"]);
+    let index = fs::read(fixture.repo.join(".git/index")).unwrap();
+    let head = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    let branch = git(&fixture.repo, &["symbolic-ref", "HEAD"]);
+    let state = invocation.join(".agentflow");
+    let init = stdout(
+        fixture
+            .cli()
+            .current_dir(&invocation)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(path(&init["state_root"]), state);
+    assert_eq!(path(&init["invocation_directory"]), invocation);
+    assert_eq!(
+        path(&init["repository"]),
+        fixture.repo.canonicalize().unwrap()
+    );
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(state.join("registry.sqlite3").is_file());
+    assert!(state.join("tmp").is_dir());
+    assert_eq!(
+        stdout(
+            fixture
+                .cli()
+                .current_dir(&invocation)
+                .args(["init", "--json"])
+                .output()
+                .unwrap()
+        ),
+        init
+    );
+    let session = stdout(
+        fixture
+            .cli()
+            .current_dir(&invocation)
+            .args(["worktree", "create", "--count", "2", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(session["project"], init);
+    let workers = session["worktrees"].as_array().unwrap();
+    assert_eq!(workers.len(), 2);
+    for worker in workers {
+        let workspace = path(&worker["path"]);
+        assert!(workspace.starts_with(state.join("worktrees")));
+        assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+        assert!(!workspace.join(".agentflow").exists());
+        assert!(git(workspace, &["status", "--porcelain"]).is_empty());
+    }
+    assert_eq!(fs::read(fixture.repo.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join(".gitignore")).unwrap(),
+        "local-user-file\n"
+    );
+    assert_eq!(git(&fixture.repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&fixture.repo, &["symbolic-ref", "HEAD"]), branch);
+    assert!(git(&fixture.repo, &["status", "--porcelain"]).is_empty());
+    let status = stdout(
+        fixture
+            .cli()
+            .current_dir(&invocation)
+            .args(["status", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(status["project_id"], init["project_id"]);
+    assert_eq!(status["state_root"], init["state_root"]);
+    let policy = fixture.temp.path().join("local-recovery.toml");
+    fs::write(&policy, "[docker]\nenabled=false\n").unwrap();
+    let recovery = stdout(
+        fixture
+            .cli()
+            .current_dir(&invocation)
+            .arg("--config")
+            .arg(&policy)
+            .args(["recover", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(recovery["worktrees"].as_array().unwrap().len(), 1);
+    let worker = path(&workers[0]["path"]);
+    let nested = stderr(
+        fixture
+            .cli()
+            .current_dir(worker)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(nested["error"]["code"], "invalid_workspace");
+    assert!(!worker.join(".agentflow").exists());
+}
+
+#[test]
+fn projects_are_bound_to_the_invocation_and_reject_foreign_sessions() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let invocation = fixture.temp.path().join("invocation");
+    let second = fixture.temp.path().join("second");
+    fs::create_dir(&invocation).unwrap();
+    fs::create_dir(&second).unwrap();
+    let session = stdout(
+        fixture
+            .cli()
+            .current_dir(&invocation)
+            .args(["worktree", "create", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let state = invocation.canonicalize().unwrap().join(".agentflow");
+    assert_eq!(path(&session["project"]["state_root"]), state);
+    assert!(!fixture.repo.join(".agentflow").exists());
+    let rebound = stderr(
+        other
+            .cli()
+            .current_dir(&invocation)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(rebound["error"]["code"], "invalid_workspace");
+    let metadata = other.repo.join(".git/objects");
+    let unsafe_invocation = stderr(
+        fixture
+            .cli()
+            .current_dir(&metadata)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(unsafe_invocation["error"]["code"], "invalid_workspace");
+    assert!(!metadata.join(".agentflow").exists());
+    let missing = stderr(
+        fixture
+            .cli()
+            .current_dir(&second)
+            .args(["status", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(missing["error"]["code"], "invalid_workspace");
+    assert!(!second.join(".agentflow").exists());
+    let init = stdout(
+        fixture
+            .cli()
+            .current_dir(&second)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_ne!(init["project_id"], session["project"]["project_id"]);
+    let foreign = stderr(
+        fixture
+            .cli()
+            .current_dir(&second)
+            .args(["recover", "--json", "--manifest"])
+            .arg(path(&session["manifest"]))
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(foreign["error"]["code"], "invalid_workspace");
+    let status = stdout(
+        Command::new(env!("CARGO_BIN_EXE_agentflow"))
+            .current_dir(&invocation)
+            .args(["status", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(status["project_id"], session["project"]["project_id"]);
+    let override_policy = fixture.temp.path().join("legacy-override.toml");
+    fs::write(
+        &override_policy,
+        format!(
+            "[execution]\nstate_dir = {}\n",
+            serde_json::to_string(&state).unwrap()
+        ),
+    )
+    .unwrap();
+    let override_error = stderr(
+        fixture
+            .cli()
+            .current_dir(&second)
+            .arg("--config")
+            .arg(&override_policy)
+            .args(["status", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(override_error["error"]["code"], "invalid_workspace");
+    fs::copy(
+        state.join("registry.sqlite3"),
+        second.join(".agentflow/registry.sqlite3"),
+    )
+    .unwrap();
+    let registry_error = stderr(
+        fixture
+            .cli()
+            .current_dir(&second)
+            .args(["status", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(registry_error["error"]["code"], "registry");
+}
+
+#[test]
+fn refuses_symlink_tracked_and_unbound_project_state() {
+    let fixture = Fixture::new();
+    let state = fixture.repo.join(".agentflow");
+    symlink(&fixture.root, &state).unwrap();
+    let unsafe_state = stderr(
+        fixture
+            .cli()
+            .current_dir(&fixture.repo)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(unsafe_state["error"]["code"], "invalid_workspace");
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(state.join("existing-data"), "preserve").unwrap();
+    let unbound = stderr(
+        fixture
+            .cli()
+            .current_dir(&fixture.repo)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(unbound["error"]["code"], "invalid_workspace");
+    assert_eq!(
+        fs::read_to_string(state.join("existing-data")).unwrap(),
+        "preserve"
+    );
+    git(&fixture.repo, &["add", ".agentflow/existing-data"]);
+    git(&fixture.repo, &["commit", "-qm", "tracked state"]);
+    git(&fixture.repo, &["rm", ".agentflow/existing-data"]);
+    let tracked = stderr(
+        fixture
+            .cli()
+            .current_dir(&fixture.repo)
+            .args(["init", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(tracked["error"]["code"], "invalid_workspace");
+    assert!(
+        tracked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tracked")
+    );
+    assert!(!state.join("project.json").exists());
 }

@@ -11,7 +11,7 @@ use agentflow_core::{
     config::Config,
     discovery,
     error::{Error, ErrorCode, Result},
-    execution, orchestration, provider, recovery, worktree,
+    execution, orchestration, project, provider, recovery, worktree,
 };
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
@@ -30,14 +30,16 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Inspect or use the Git checkout at this directory.
-    #[arg(long, global = true, default_value = ".")]
-    repo: PathBuf,
+    #[arg(long, global = true)]
+    repo: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Initialize or verify the private project state at the invocation directory.
+    Init,
     /// Inspect host, Docker, Git, and installed provider executables.
     Doctor,
     /// Build and test the committed source of a managed worker in Docker.
@@ -126,7 +128,7 @@ enum SessionAction {
 enum WorktreeAction {
     /// Create a session and dedicated branches and worktrees at committed HEAD.
     Create {
-        /// Existing external directory for the new session, or git.workspace_root.
+        /// Explicit legacy external workspace root. New projects use local state.
         #[arg(long)]
         root: Option<PathBuf>,
         /// Number of independent worktrees to create.
@@ -200,8 +202,113 @@ async fn main() -> ExitCode {
 }
 
 async fn execute(cli: Cli) -> Result<u8> {
-    let config = Config::load(cli.config.as_deref())?;
+    let mut config = Config::load(cli.config.as_deref())?;
+    if matches!(
+        cli.command,
+        Action::Orchestrate {
+            allow_remote_inference: false,
+            ..
+        }
+    ) {
+        return Err(Error::new(
+            ErrorCode::InvalidArguments,
+            "Use --allow-remote-inference to authorize sending the task and accessible source to the selected provider.",
+        ));
+    }
+    if config.quality.is_none() && matches!(cli.command, Action::Quality(_) | Action::Integrate(_))
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "An explicit trusted [quality] policy is required.",
+        ));
+    }
+    let invocation = std::env::current_dir()
+        .and_then(|path| path.canonicalize())
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidPath,
+                "The invocation directory is inaccessible.",
+            )
+        })?;
+    let root = match &cli.command {
+        Action::Worktree {
+            action: WorktreeAction::Create { root, .. },
+        } => root.as_deref(),
+        _ => None,
+    };
+    let legacy = config.execution.state_dir.is_some()
+        || config.git.workspace_root.is_some()
+        || root.is_some();
+    let selected = cli.repo.as_deref();
+    if legacy {
+        if matches!(cli.command, Action::Init) {
+            return Err(Error::new(
+                ErrorCode::InvalidArguments,
+                "Project initialization requires the local layout. Remove explicit legacy state and workspace overrides.",
+            ));
+        }
+        if matches!(cli.command, Action::Worktree { .. }) {
+            if project::contains_state(&invocation) {
+                return Err(Error::new(
+                    ErrorCode::InvalidWorkspace,
+                    "Cannot create a worktree session from managed state.",
+                ));
+            }
+            project::reject_legacy_override(&invocation)?;
+        }
+        for path in [
+            config.execution.state_dir.as_deref(),
+            config.git.workspace_root.as_deref(),
+            root,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            project::reject_legacy_override(path)?;
+        }
+        if config.execution.state_dir.is_none()
+            && !matches!(
+                cli.command,
+                Action::Worktree { .. } | Action::Doctor | Action::Provider { .. }
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "Legacy registry operations require an explicit execution.state_dir.",
+            ));
+        }
+    } else {
+        let initialize = matches!(cli.command, Action::Init | Action::Worktree { .. });
+        let state = invocation.join(".agentflow");
+        let observational = matches!(cli.command, Action::Doctor | Action::Provider { .. });
+        if !observational || project::read_binding(&state)?.is_some() {
+            let context = project::resolve(&invocation, selected, &config, initialize).await?;
+            context.configure(&mut config);
+        } else if matches!(cli.command, Action::Doctor) {
+            config.execution.state_dir = Some(state);
+        }
+    }
     match &cli.command {
+        Action::Init => {
+            let context = config
+                .project
+                .as_ref()
+                .expect("initialized project context");
+            let mut out = io::stdout().lock();
+            if cli.json {
+                write_json(&mut out, context)
+            } else {
+                writeln!(
+                    out,
+                    "Project {}\nState root {}\nRepository {}",
+                    context.project_id,
+                    context.state_root.display(),
+                    context.repository.display()
+                )
+            }
+            .map_err(output_error)?;
+            return Ok(0);
+        }
         Action::Recover { manifest, apply } => {
             let result = recovery::run(&config, manifest.as_deref(), *apply).await?;
             let mut out = io::stdout().lock();
@@ -320,8 +427,12 @@ async fn execute(cli: Cli) -> Result<u8> {
         }
         _ => {}
     }
-    let directory = cli
-        .repo
+    let directory = config
+        .project
+        .as_ref()
+        .map(|context| context.repository.as_path())
+        .or(selected)
+        .unwrap_or(invocation.as_path())
         .canonicalize()
         .ok()
         .filter(|path| path.is_dir())

@@ -114,6 +114,10 @@ pub fn resource_status(
     status: &agentflow_core::execution::ResourceStatus,
 ) -> io::Result<()> {
     let held = status.reserved;
+    line(out, "State root", status.state_root.display())?;
+    if let Some(id) = status.project_id {
+        line(out, "Project", id)?;
+    }
     writeln!(
         out,
         "Reserved {} workload(s), {} millicores, {} memory bytes, {} estimated disk bytes",
@@ -198,6 +202,12 @@ fn line(out: &mut impl Write, label: &str, value: impl Display) -> io::Result<()
 }
 
 pub fn doctor(out: &mut impl Write, report: &Report) -> io::Result<()> {
+    if let Some(state) = &report.state_root {
+        line(out, "State root", state.display())?;
+    }
+    if let Some(id) = report.project_id {
+        line(out, "Project", id)?;
+    }
     let host = &report.host;
     writeln!(out, "Host")?;
     line(out, "Operating system", host.operating_system)?;
@@ -370,6 +380,14 @@ pub fn doctor(out: &mut impl Write, report: &Report) -> io::Result<()> {
 }
 
 pub fn worktrees(out: &mut impl Write, session: &Session) -> io::Result<()> {
+    if let Some(project) = &session.project {
+        writeln!(
+            out,
+            "Project {} at {}",
+            project.project_id,
+            project.state_root.display()
+        )?;
+    }
     writeln!(
         out,
         "Created {} worktree(s) at {}",
