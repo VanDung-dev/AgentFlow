@@ -230,6 +230,133 @@ fn watch_replays_and_wait_reports_action_required_without_inference() {
     );
 }
 
+#[test]
+fn goal_binding_replays_and_replanning_preserves_previous_sessions() {
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.policy,
+        "[docker]\nenabled=false\n[resources]\ncpu_budget_millis=50\n",
+    )
+    .unwrap();
+    let goal = json(
+        fixture.cli().args([
+            "goal",
+            "create",
+            "--external-id",
+            "host:goal-fixture",
+            "--objective",
+            "Verify two revisions",
+            "--acceptance",
+            "First passes",
+            "--acceptance",
+            "Second passes",
+            "--deadline-unix-seconds",
+            "2000000000",
+        ]),
+        0,
+    );
+    let goal_id = goal["id"].as_str().unwrap();
+    let other = json(
+        fixture.cli().args([
+            "goal",
+            "create",
+            "--objective",
+            "Other",
+            "--acceptance",
+            "Pass",
+        ]),
+        0,
+    );
+    let other_id = other["id"].as_str().unwrap();
+    let foreign = Fixture::new();
+    fs::write(&foreign.policy, "[docker]\nenabled=false\n").unwrap();
+    json(foreign.cli().args(["init"]), 0);
+    output(foreign.cli().args(["goal", "status", "--id", goal_id]), 2);
+    let session = json(fixture.cli().args(["worktree", "create"]), 0);
+    let id = session["session_id"].as_str().unwrap();
+    let manifest = session["manifest"].as_str().unwrap();
+    let plan = fixture.root.join("goal-plan.toml");
+    let plan_text = format!(
+        "[validation]\nbase_image='sha256:{}'\nbuild_script='build.sh'\ntest_script='test.sh'\n[[tasks]]\nid='first'\nworker='worker-01'\ndescription='Fixture'\nacceptance=['Pass']\nscope=['first.txt']\n",
+        "a".repeat(64)
+    );
+    fs::write(&plan, &plan_text).unwrap();
+    let orchestrate = |manifest: &str, goal: &str| {
+        let mut cli = fixture.cli();
+        cli.args(["orchestrate", "--manifest", manifest, "--plan"])
+            .arg(&plan)
+            .args(["--allow-remote-inference", "--wait", "--goal", goal]);
+        cli
+    };
+    let started = json(&mut orchestrate(manifest, "host:goal-fixture"), 75);
+    assert_eq!(started["goal_id"], goal_id);
+    output(&mut orchestrate(manifest, other_id), 2);
+    fs::write(
+        &plan,
+        plan_text.replace("description='Fixture'", "description='Rewritten'"),
+    )
+    .unwrap();
+    output(&mut orchestrate(manifest, goal_id), 1);
+    fs::write(&plan, &plan_text).unwrap();
+    let replay = lines(
+        &output(
+            fixture
+                .cli()
+                .args(["session", "watch", "--id", id, "--jsonl"]),
+            0,
+        )
+        .stdout,
+    );
+    assert!(replay.iter().any(|event|event["event_type"]=="goal.session_bound" && event["goal_id"]==goal_id));
+    assert!(!replay.iter().any(|event| event["goal_id"] == other_id));
+    let incomplete = json(
+        fixture.cli().args([
+            "goal", "complete", "--id", goal_id, "--accept", "1", "--accept", "2",
+        ]),
+        1,
+    );
+    assert_eq!(incomplete["goal"]["status"], "active");
+    assert_eq!(incomplete["criteria"][0]["confirmed"], false);
+    let replacement = json(fixture.cli().args(["worktree", "create"]), 0);
+    let replacement_manifest = replacement["manifest"].as_str().unwrap();
+    output(
+        orchestrate(replacement_manifest, goal_id).args(["--supersedes", id]),
+        2,
+    );
+    json(fixture.cli().args(["session", "cancel", "--id", id]), 0);
+    let cancelled = json(&mut orchestrate(manifest, goal_id), 130);
+    assert_eq!(cancelled["tasks"][0]["state"], "cancelled");
+    let new = json(
+        orchestrate(replacement_manifest, goal_id).args(["--supersedes", id]),
+        75,
+    );
+    assert_eq!(new["goal_id"], goal_id);
+    let report = json(fixture.cli().args(["goal", "report", "--id", goal_id]), 0);
+    let sessions = report["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let historical = sessions
+        .iter()
+        .find(|row| row["binding"]["session_id"] == id)
+        .unwrap();
+    assert_eq!(
+        historical["binding"]["superseded_by"],
+        replacement["session_id"]
+    );
+    assert_eq!(
+        historical["report"]["tasks"][0]["task"]["state"],
+        "cancelled"
+    );
+    assert!(
+        historical["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["reason"] == "configured_budget_insufficient")
+    );
+    assert_eq!(report["provider_attempts"], 0);
+    assert!(report["inference_tokens"].is_null());
+}
+
 struct ChildGuard(Option<Child>);
 impl ChildGuard {
     fn start(command: &mut Command) -> Self {

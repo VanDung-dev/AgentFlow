@@ -89,6 +89,9 @@ enum IntegrationAction {
     Prepare {
         #[arg(long, required = true)]
         worker: Vec<String>,
+        /// Explicitly select or refresh the local integration target for a new candidate.
+        #[arg(long)]
+        target_branch: Option<String>,
     },
     /// Continue after staging a conflict resolution in the integration checkout.
     Resume {
@@ -209,8 +212,17 @@ pub async fn integrate(
 ) -> Result<u8> {
     let manifest = &options.manifest;
     let candidate = match &options.action {
-        IntegrationAction::Prepare { worker } => {
-            quality::prepare_integration(config, manifest, worker).await?
+        IntegrationAction::Prepare {
+            worker,
+            target_branch,
+        } => {
+            quality::prepare_integration_for_target(
+                config,
+                manifest,
+                worker,
+                target_branch.as_deref(),
+            )
+            .await?
         }
         IntegrationAction::Resume { candidate } => {
             quality::resume_integration(config, manifest, *candidate).await?
@@ -226,6 +238,16 @@ pub async fn integrate(
                     "Verified merge proposal {} at {} from base {}",
                     proposal.candidate.id, proposal.candidate.revision, proposal.base_revision
                 )
+                .and_then(|()| {
+                    crate::human::target(
+                        &mut out,
+                        proposal
+                            .candidate
+                            .provenance
+                            .as_ref()
+                            .and_then(|origin| origin.target.as_ref()),
+                    )
+                })
             }
             .map_err(output_error)?;
             return Ok(0);
@@ -241,6 +263,15 @@ pub async fn integrate(
             candidate.id, candidate.state, candidate.revision
         )
         .and_then(|()| writeln!(out, "  Worktree {:?}", candidate.worktree))
+        .and_then(|()| {
+            crate::human::target(
+                &mut out,
+                candidate
+                    .provenance
+                    .as_ref()
+                    .and_then(|origin| origin.target.as_ref()),
+            )
+        })
     }
     .map_err(output_error)?;
     Ok(u8::from(candidate.state != CandidateState::Merged))

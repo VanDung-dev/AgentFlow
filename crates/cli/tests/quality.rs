@@ -1,5 +1,6 @@
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -559,4 +560,333 @@ fn verified_integration_requires_current_signed_gates_and_rebuilds_after_conflic
         fixture.integration("proposal").args(["--candidate", id]),
         "gate_blocked",
     );
+}
+
+#[test]
+#[ignore = "requires Docker and AGENTFLOW_LIVE_BASE, with a local provider fixture and disposable SSH keys"]
+fn goal_requires_all_current_proposals_and_explicit_acceptance_across_sessions() {
+    let base = std::env::var("AGENTFLOW_LIVE_BASE").unwrap();
+    let mut fixture = Fixture::new(&base);
+    let auth = fixture.root.join("auth.json");
+    fs::write(&auth, "{}").unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = fs::read_to_string(&fixture.config).unwrap();
+    fs::write(&fixture.config,format!("{config}\n[providers]\ncodex_auth_file={}\n[agents]\nmax_workers=1\ntimeout_seconds=20\n[[evidence.artifacts]]\nname='built-artifact'\nphase='build'\npath='artifact'\nformat='text'\nrequired=true\n",serde_json::to_string(&auth).unwrap())).unwrap();
+    let provider_dir = fixture.root.join("bin");
+    fs::create_dir(&provider_dir).unwrap();
+    let calls = fixture.root.join("provider-calls");
+    let mut script = format!(
+        "#!/bin/sh\nset -eu\ncase \"$1\" in\n--version) printf '%s\\n' 'codex-cli 0.177.4'; exit ;;\nexec) printf '%s\\n' '--json --ephemeral --output-schema --skip-git-repo-check'; exit ;;\nsandbox) if [ \"$2\" = --help ]; then printf '%s\\n' '--permission-profile --include-managed-config'; fi; exit ;;\nmcp) printf '%s\\n' '[]'; exit ;;\n--strict-config) ;;\n*) exit 88 ;;\nesac\n/bin/cat >/dev/null\nprintf 'call\\n' >> '{}'\n",
+        calls.to_string_lossy().replace('\'', "'\"'\"'")
+    );
+    for event in [
+        serde_json::json!({"type":"thread.started","thread_id":"d7cf705a-eaa0-4ccf-93a5-2c171f81f410"}),
+        serde_json::json!({"type":"turn.started"}),
+        serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":serde_json::json!({"edits":[{"path":"common.txt","content":"one\ntwo\n"},{"path":"feature-a.txt","content":"a\n"},{"path":"feature-b.txt","content":"b\n"}]}).to_string()}}),
+        serde_json::json!({"type":"turn.completed"}),
+    ] {
+        script.push_str(&format!("printf '%s\\n' '{event}'\n"));
+    }
+    let provider = provider_dir.join("codex");
+    fs::write(&provider, script).unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![provider_dir];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+
+    let goal = json(
+        fixture.cli().args([
+            "goal",
+            "create",
+            "--external-id",
+            "host:integration-fixture",
+            "--objective",
+            "Deliver two verified sessions",
+            "--acceptance",
+            "First revision accepted",
+            "--acceptance",
+            "Second revision accepted",
+        ]),
+        0,
+    );
+    let goal_id = goal["id"].as_str().unwrap();
+    let orchestrate = |fixture: &Fixture, task: &str| {
+        let plan = fixture.root.join(format!("{task}.toml"));
+        fs::write(&plan,format!("[validation]\nbase_image='{base}'\nbuild_script='ci/build.sh'\ntest_script='ci/unit.sh'\n[[tasks]]\nid='{task}'\nworker='worker-01'\ndescription='Implement fixture'\nacceptance=['Build and unit gate pass']\nscope=['common.txt','feature-a.txt','feature-b.txt']\n")).unwrap();
+        let report = json(
+            fixture
+                .cli()
+                .env("PATH", &path)
+                .args(["orchestrate", "--manifest", &fixture.manifest, "--plan"])
+                .arg(plan)
+                .args(["--allow-remote-inference", "--wait", "--goal", goal_id]),
+            0,
+        );
+        assert_eq!(report["goal_id"], goal_id);
+        assert_eq!(report["tasks"][0]["state"], "passed");
+        report["tasks"][0]["result_commit"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let qualify_worker = |fixture: &Fixture| {
+        json(&mut fixture.quality("init"), 0);
+        json(fixture.quality("check").args(["--subject", "worker-01"]), 0);
+        let (statement, signature) = fixture.sign("worker-01", "review", "reviewer", false);
+        assert_eq!(
+            json(&mut fixture.record(&statement, &signature), 0)["eligible"],
+            true
+        );
+    };
+    let approve = |fixture: &Fixture, id: &str| {
+        json(fixture.quality("check").args(["--subject", id]), 0);
+        let (review, signature) = fixture.sign(id, "review", "reviewer", false);
+        assert_eq!(
+            json(&mut fixture.record(&review, &signature), 0)["eligible"],
+            false
+        );
+        let pending = json(
+            fixture.cli().args([
+                "goal", "complete", "--id", goal_id, "--accept", "1", "--accept", "2",
+            ]),
+            1,
+        );
+        let inspection = pending["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|session| session["binding"]["session_id"] == fixture.session_id)
+            .unwrap()["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["candidate"]["id"] == id)
+            .unwrap();
+        assert_eq!(
+            gate(&inspection["quality"], "final_approval")["status"],
+            "unavailable"
+        );
+        let (approval, signature) = fixture.sign(id, "approval", "approver", false);
+        assert_eq!(
+            json(&mut fixture.record(&approval, &signature), 0)["eligible"],
+            true
+        );
+        json(fixture.integration("proposal").args(["--candidate", id]), 0)
+    };
+    let first_session = fixture.session_id.clone();
+    let first_manifest = fixture.manifest.clone();
+    let first_commit = orchestrate(&fixture, "first-goal-task");
+    qualify_worker(&fixture);
+    let first_candidate = json(
+        fixture
+            .integration("prepare")
+            .args(["--worker", "worker-01"]),
+        0,
+    );
+    let first_id = first_candidate["id"].as_str().unwrap();
+    let no_approval = json(
+        fixture.cli().args([
+            "goal", "complete", "--id", goal_id, "--accept", "1", "--accept", "2",
+        ]),
+        1,
+    );
+    assert_eq!(no_approval["goal"]["status"], "active");
+    let first_proposal = approve(&fixture, first_id);
+    assert_eq!(
+        first_proposal["candidate"]["members"][0]["revision"],
+        first_commit
+    );
+    assert_eq!(first_proposal["approvals"][0]["signer"], "approver");
+
+    git(&fixture.repo, &["branch", "release"]);
+    let created = json(
+        fixture
+            .cli()
+            .args(["worktree", "create", "--target-branch", "release"]),
+        0,
+    );
+    fixture.manifest = created["manifest"].as_str().unwrap().to_owned();
+    fixture.session_id = created["session_id"].as_str().unwrap().to_owned();
+    let second_commit = orchestrate(&fixture, "second-goal-task");
+    assert_ne!(first_commit, second_commit);
+    qualify_worker(&fixture);
+    let stale_candidate = json(
+        fixture
+            .integration("prepare")
+            .args(["--worker", "worker-01"]),
+        0,
+    );
+    let stale_id = stale_candidate["id"].as_str().unwrap();
+    let stale_proposal = approve(&fixture, stale_id);
+    let advanced = git(
+        &fixture.repo,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "advance intended target",
+        ],
+    );
+    git(&fixture.repo, &["branch", "-f", "release", &advanced]);
+    error(
+        fixture
+            .integration("proposal")
+            .args(["--candidate", stale_id]),
+        "gate_blocked",
+    );
+    error(
+        fixture
+            .integration("prepare")
+            .args(["--worker", "worker-01"]),
+        "gate_blocked",
+    );
+    let stale = json(
+        fixture.cli().args([
+            "goal", "complete", "--id", goal_id, "--accept", "1", "--accept", "2",
+        ]),
+        1,
+    );
+    assert_eq!(stale["goal"]["status"], "active");
+    let inspection = stale["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["binding"]["session_id"] == fixture.session_id)
+        .unwrap()["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["candidate"]["id"] == stale_id)
+        .unwrap();
+    assert!(inspection["proposal"].is_null());
+    assert_eq!(
+        inspection["recorded_assessment"]["id"],
+        stale_proposal["assessment"]
+    );
+    assert!(inspection["recorded_assessment"]["attestations"].as_array().unwrap().iter().any(|attestation|attestation["kind"]=="approval" && attestation["approved"]==true));
+    let refreshed = json(
+        fixture.integration("prepare").args([
+            "--worker",
+            "worker-01",
+            "--target-branch",
+            "release",
+        ]),
+        0,
+    );
+    let refreshed_id = refreshed["id"].as_str().unwrap();
+    assert_eq!(refreshed["provenance"]["target"]["revision"], advanced);
+    assert_eq!(refreshed["provenance"]["pinned_base"], fixture.parent_head);
+    let second_proposal = approve(&fixture, refreshed_id);
+    assert_eq!(second_proposal["base_revision"], advanced);
+    assert_eq!(
+        second_proposal["candidate"]["members"][0]["revision"],
+        second_commit
+    );
+
+    let report = json(
+        fixture
+            .cli()
+            .args(["goal", "report", "--id", "host:integration-fixture"]),
+        0,
+    );
+    assert_eq!(report["ready_for_confirmation"], true, "{report}");
+    assert_eq!(report["provider_attempts"], 2);
+    let sessions = report["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let first = sessions
+        .iter()
+        .find(|session| session["binding"]["session_id"] == first_session)
+        .unwrap();
+    let second = sessions
+        .iter()
+        .find(|session| session["binding"]["session_id"] == fixture.session_id)
+        .unwrap();
+    assert_ne!(
+        first["report"]["tasks"][0]["branch"],
+        second["report"]["tasks"][0]["branch"]
+    );
+    assert_eq!(first["verified_candidate"], first_id);
+    assert_eq!(second["verified_candidate"], refreshed_id);
+    for session in sessions {
+        assert!(session["binding"]["provider_config_digest"].is_string());
+        assert!(session["report"]["plan_available"].as_bool().unwrap());
+        assert!(
+            session["report"]["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|run| run["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|file| file["kind"]
+                        .as_str()
+                        .is_some_and(|kind| kind.contains("built-artifact"))
+                        && file["status"] == "available"))
+        );
+    }
+    let pending = json(
+        fixture
+            .cli()
+            .args(["goal", "complete", "--id", goal_id, "--accept", "1"]),
+        1,
+    );
+    assert_eq!(pending["goal"]["status"], "active");
+    let completed = json(
+        fixture.cli().args([
+            "goal", "complete", "--id", goal_id, "--accept", "1", "--accept", "2",
+        ]),
+        0,
+    );
+    assert_eq!(completed["goal"]["status"], "completed");
+    assert_eq!(
+        completed["goal"]["completion"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        completed["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["confirmed"] == true)
+    );
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 2);
+    let replay = output(
+        fixture
+            .cli()
+            .args(["session", "watch", "--id", &fixture.session_id, "--jsonl"]),
+        0,
+    );
+    assert!(
+        String::from_utf8(replay.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|event| event["event_type"] == "goal.completed" && event["goal_id"] == goal_id)
+    );
+    assert_eq!(
+        git(&fixture.repo, &["rev-parse", "HEAD"]),
+        fixture.parent_head
+    );
+    assert_eq!(git(&fixture.repo, &["status", "--porcelain"]), "");
+    let modified = Path::new(first_candidate["worktree"].as_str().unwrap());
+    git(
+        modified,
+        &["commit", "--allow-empty", "-qm", "modified candidate"],
+    );
+    fixture.manifest = first_manifest;
+    error(
+        fixture
+            .integration("proposal")
+            .args(["--candidate", first_id]),
+        "gate_blocked",
+    );
+    let history = json(fixture.cli().args(["goal", "status", "--id", goal_id]), 0);
+    assert_eq!(history["goal"]["status"], "completed");
+    assert!(!history["blockers"].as_array().unwrap().is_empty());
 }

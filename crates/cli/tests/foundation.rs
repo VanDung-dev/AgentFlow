@@ -148,6 +148,52 @@ fn creates_independent_worktrees_and_preserves_parent_branch_content_and_index()
 }
 
 #[test]
+fn source_and_target_provenance_handles_branch_names_and_detached_head() {
+    let fixture = Fixture::new();
+    let base = String::from_utf8(git(&fixture.repo, &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    git(&fixture.repo, &["branch", "release"]);
+    for branch in ["main", "master", "feature/next"] {
+        git(&fixture.repo, &["checkout", "-qb", branch]);
+        let session = stdout(fixture.worktree().output().unwrap());
+        let origin = &session["provenance"];
+        assert_eq!(origin["source_branch"], branch);
+        assert_eq!(origin["pinned_base"], base);
+        assert_eq!(origin["target"]["branch"], branch);
+        assert_eq!(origin["target"]["revision"], base);
+        let explicit = stdout(
+            fixture
+                .worktree()
+                .args(["--target-branch", "release"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(explicit["provenance"]["source_branch"], branch);
+        assert_eq!(explicit["provenance"]["target"]["branch"], "release");
+    }
+    git(&fixture.repo, &["checkout", "--detach", "HEAD"]);
+    let detached = stdout(fixture.worktree().output().unwrap());
+    assert!(detached["provenance"]["source_branch"].is_null());
+    assert!(detached["provenance"]["target"].is_null());
+    let explicit = stdout(
+        fixture
+            .worktree()
+            .args(["--target-branch", "release"])
+            .output()
+            .unwrap(),
+    );
+    assert!(explicit["provenance"]["source_branch"].is_null());
+    assert_eq!(explicit["provenance"]["target"]["revision"], base);
+    assert_eq!(
+        git(&fixture.repo, &["rev-parse", "HEAD"]),
+        format!("{base}\n").as_bytes()
+    );
+    assert!(git(&fixture.repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
 fn dirty_initialization_requires_policy_and_uses_only_committed_head() {
     let fixture = Fixture::new();
     fs::write(fixture.repo.join("payload.txt"), "staged\n").unwrap();

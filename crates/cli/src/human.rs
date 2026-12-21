@@ -110,6 +110,9 @@ pub fn orchestration(
     report: &agentflow_core::orchestration::SessionStatus,
 ) -> io::Result<()> {
     writeln!(out, "Orchestration session {}", report.session_id)?;
+    if let Some(goal) = &report.goal_id {
+        writeln!(out, "Goal {goal}")?;
+    }
     for task in &report.tasks {
         writeln!(out, "  {} ({}) {:?}", task.id, task.worker, task.state)?;
         if let Some(detail) = &task.detail {
@@ -448,6 +451,14 @@ pub fn worktrees(out: &mut impl Write, session: &Session) -> io::Result<()> {
         session.worktrees.len(),
         session.base_commit
     )?;
+    if let Some(origin) = &session.provenance {
+        writeln!(
+            out,
+            "Source {}",
+            origin.source_branch.as_deref().unwrap_or("detached HEAD")
+        )?;
+        target(out, origin.target.as_ref())?;
+    }
     line(
         out,
         "Ownership manifest",
@@ -467,4 +478,21 @@ pub fn worktrees(out: &mut impl Write, session: &Session) -> io::Result<()> {
         writeln!(out, "  {} {:?}", workspace.branch, workspace.path)?;
     }
     Ok(())
+}
+
+pub fn target(
+    out: &mut impl Write,
+    target: Option<&agentflow_core::git::Target>,
+) -> io::Result<()> {
+    match target {
+        Some(target) => writeln!(
+            out,
+            "  Integration target {} at {}",
+            target.branch, target.revision
+        ),
+        None => writeln!(
+            out,
+            "  Integration target unset. Select a target before final application."
+        ),
+    }
 }

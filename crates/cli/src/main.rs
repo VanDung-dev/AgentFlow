@@ -1,3 +1,4 @@
+mod cli_goal;
 mod cli_quality;
 mod human;
 
@@ -81,6 +82,11 @@ enum Action {
     Quality(cli_quality::QualityOptions),
     /// Prepare and verify an integration proposal.
     Integrate(cli_quality::IntegrationOptions),
+    /// Create, inspect or explicitly complete a Goal.
+    Goal {
+        #[command(subcommand)]
+        action: cli_goal::GoalAction,
+    },
     /// Coordinate the tasks of an AgentFlow worktree session.
     Orchestrate {
         #[arg(long)]
@@ -93,6 +99,12 @@ enum Action {
         /// Supervise recoverable resource deferrals until progress or external action is required.
         #[arg(long)]
         wait: bool,
+        /// Bind this immutable session plan to a local or external Goal ID.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Replace an earlier terminal session of this Goal while preserving its history.
+        #[arg(long, requires = "goal")]
+        supersedes: Option<uuid::Uuid>,
     },
     /// Read or control one orchestration session.
     Session {
@@ -203,6 +215,9 @@ enum WorktreeAction {
         /// Number of independent worktrees to create.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=i64::from(worktree::MAX_WORKTREES_PER_REQUEST)))]
         count: u16,
+        /// Local branch intended for integration. Defaults to the source branch if attached.
+        #[arg(long)]
+        target_branch: Option<String>,
     },
 }
 
@@ -391,7 +406,14 @@ async fn execute(cli: Cli) -> Result<u8> {
             ));
         }
     } else {
-        let initialize = matches!(cli.command, Action::Init | Action::Worktree { .. });
+        let initialize = matches!(
+            cli.command,
+            Action::Init
+                | Action::Worktree { .. }
+                | Action::Goal {
+                    action: cli_goal::GoalAction::Create { .. }
+                }
+        );
         let state = invocation.join(".agentflow");
         let observational = matches!(cli.command, Action::Doctor | Action::Provider { .. });
         if !observational || project::read_binding(&state)?.is_some() {
@@ -437,14 +459,30 @@ async fn execute(cli: Cli) -> Result<u8> {
         Action::Integrate(options) => {
             return cli_quality::integrate(&config, options, cli.json).await;
         }
+        Action::Goal { action } => return cli_goal::execute(&config, action, cli.json).await,
         Action::Orchestrate {
             manifest,
             plan,
             allow_remote_inference,
             wait,
+            goal,
+            supersedes,
         } => {
-            let result =
-                orchestration::run(&config, plan, manifest, *allow_remote_inference, *wait).await?;
+            let binding = goal
+                .as_deref()
+                .map(|goal| orchestration::goals::BindingRequest {
+                    goal,
+                    supersedes: *supersedes,
+                });
+            let result = orchestration::run_with_goal(
+                &config,
+                plan,
+                manifest,
+                *allow_remote_inference,
+                *wait,
+                binding,
+            )
+            .await?;
             report_session(cli.json, &result)?;
             return Ok(result.exit_code());
         }
@@ -660,9 +698,21 @@ async fn execute(cli: Cli) -> Result<u8> {
             }
         }
         Action::Worktree {
-            action: WorktreeAction::Create { root, count },
+            action:
+                WorktreeAction::Create {
+                    root,
+                    count,
+                    target_branch,
+                },
         } => {
-            let session = worktree::create(&directory, &config, root.as_deref(), count).await?;
+            let session = worktree::create_with_target(
+                &directory,
+                &config,
+                root.as_deref(),
+                count,
+                target_branch.as_deref(),
+            )
+            .await?;
             let mut output = io::stdout().lock();
             if cli.json {
                 write_json(&mut output, &session)
