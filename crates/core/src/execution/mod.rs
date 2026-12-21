@@ -1,4 +1,5 @@
 mod docker;
+pub(crate) mod journal;
 mod monitor;
 pub(crate) mod recovery;
 pub(crate) mod registry;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 use crate::{
     config::{Config, ExecutionNetwork, ExecutionPolicy},
     error::{Error, ErrorCode, Result},
-    resources::{Budget, Level, Report, Reservation, deferred},
+    resources::{Budget, Report, Reservation, deferred},
 };
 
 use self::{
@@ -170,10 +171,25 @@ pub fn status(config: &Config) -> Result<ResourceStatus> {
     Registry::open(config.execution.state_dir.as_deref(), false)?.status()
 }
 
+pub(crate) fn provider_admission_allowed(config: &Config) -> Result<bool> {
+    Registry::open(config.execution.state_dir.as_deref(), false)?.provider_admission_allowed(config)
+}
+
 pub(crate) async fn check_environment(config: &Config, base_image: &str) -> Result<()> {
     let docker = Docker::connect(config).await?;
     docker.validate_limits(&config.execution)?;
     docker.base(base_image).await
+}
+
+/// Refresh the same admission state when an orchestration session has no
+/// active validation container. The coordinator still holds the host domain.
+pub(crate) async fn observe_idle(config: &Config, workspace: &Path) -> Result<()> {
+    let state = registry::state_path(config.execution.state_dir.as_deref())?;
+    let docker = Docker::connect(config).await?;
+    let mut registry = Registry::open(Some(&state), false)?;
+    let mut monitor = monitor::Monitor::new(config, &docker, &state, workspace);
+    monitor.admission_sample(&mut registry).await?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -288,14 +304,7 @@ pub(crate) async fn run_controlled(
         .await?;
     }
     let mut monitor = monitor::Monitor::new(config, &docker, &state, &source.workspace);
-    let sample = monitor.sample(&registry).await?;
-    let initial = registry.observe(&docker.engine.id, sample, config)?;
-    if initial.pressure.level() == Level::Critical {
-        monitor.enforce_victim(&registry).await?;
-    }
-    if initial.pressure.storage >= Level::Pressure && config.storage.auto_cleanup {
-        monitor.sweep(&mut registry).await?;
-    }
+    let initial = monitor.admission_sample(&mut registry).await?;
     let running: HashSet<_> = docker.running_managed().await?.into_iter().collect();
     let candidates = registry.live_container_candidates(&docker.engine.id)?;
     let known: HashSet<_> = candidates

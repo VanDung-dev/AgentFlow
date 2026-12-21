@@ -18,3 +18,7 @@ INSERT INTO quality_assessments SELECT a.* FROM legacy.quality_assessments a JOI
 INSERT INTO quality_attestations SELECT a.* FROM legacy.quality_attestations a JOIN quality_assessments q ON q.id=a.assessment;
 INSERT INTO integration_candidates(id,session,manifest,members,next_member,revision,state,updated_at)
 SELECT c.id,c.session,m.manifest,c.members,c.next_member,c.revision,c.state,c.updated_at FROM legacy.integration_candidates c JOIN migration_sessions m ON m.id=c.id;
+INSERT INTO project_events(sequence,schema_version,event_type,recorded_at_ms,severity,project_id,session,task,attempt,run,revision,reason,payload)
+SELECT e.sequence,e.schema_version,e.event_type,e.recorded_at_ms,e.severity,e.project_id,e.session,e.task,e.attempt,e.run,e.revision,e.reason,e.payload
+FROM legacy.project_events e WHERE e.session IN (SELECT id FROM migration_sessions) OR e.run IN (SELECT id FROM runs)
+ORDER BY e.sequence;

@@ -1,3 +1,4 @@
+pub mod events;
 mod plan;
 mod store;
 mod workspace;
@@ -24,7 +25,6 @@ use crate::{
         snapshot,
     },
     provider::{self, Job, Provider, Selection, cancelled},
-    resources::State as PressureState,
     worktree::WorkspaceState,
 };
 
@@ -68,6 +68,7 @@ pub async fn run(
     plan_file: &Path,
     manifest: &Path,
     remote_authorized: bool,
+    supervised: bool,
 ) -> Result<SessionStatus> {
     if !remote_authorized {
         return Err(Error::new(
@@ -136,6 +137,25 @@ pub async fn run(
     {
         return store.report();
     }
+    if supervised {
+        let allocation = crate::resources::Reservation::new(config, 50);
+        let impossible = config
+            .resources
+            .cpu_budget_millis
+            .is_some_and(|cap| u64::from(cap) < allocation.cpu_millis)
+            || config
+                .resources
+                .memory_budget_mib
+                .is_some_and(|cap| u64::from(cap) * 1024 * 1024 < allocation.memory_bytes)
+            || config
+                .storage
+                .docker_budget_gb
+                .is_some_and(|cap| u64::from(cap) * 1_000_000_000 < allocation.storage_bytes);
+        if impossible {
+            store.session_action("configured_budget_insufficient","The configured capacity ceiling is smaller than one managed validation reservation. Adjust the explicit policy before resuming.")?;
+            return store.report();
+        }
+    }
     let credential = match settings.selected {
         Selection::Codex => &settings.codex_auth_file,
         Selection::Anthropic => &settings.anthropic_key_file,
@@ -153,12 +173,25 @@ pub async fn run(
                 .iter()
                 .any(|worker| path.starts_with(&worker.path)))
     {
+        store.session_action(
+            "unsafe_provider_credential",
+            "The provider authentication file must be outside all source workspaces.",
+        )?;
         return Err(plan::invalid(
             "The provider authentication file must be outside all source workspaces.",
         ));
     }
-    execution::check_environment(config, &plan.validation.base_image).await?;
-    let provider = provider::connect(config).await?;
+    if let Err(error) = execution::check_environment(config, &plan.validation.base_image).await {
+        store.session_action("validation_environment_unavailable", &error.message)?;
+        return Err(error);
+    }
+    let provider = match provider::connect(config).await {
+        Ok(provider) => provider,
+        Err(error) => {
+            store.session_action("provider_unavailable", &error.message)?;
+            return Err(error);
+        }
+    };
     let controller = Controller {
         provider: provider.as_ref(),
         config,
@@ -166,6 +199,8 @@ pub async fn run(
         manifest: &session.manifest,
         session: session.session_id,
         lease: &lease,
+        workspace: &session.repository,
+        supervised,
     };
     controller.coordinate(&mut store).await
 }
@@ -177,6 +212,15 @@ struct Controller<'a> {
     manifest: &'a Path,
     session: Uuid,
     lease: &'a File,
+    workspace: &'a Path,
+    supervised: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Progress {
+    Advanced,
+    Capacity,
+    ActionRequired,
 }
 
 impl Controller<'_> {
@@ -186,6 +230,7 @@ impl Controller<'_> {
         let result = async {
         let mut running = BTreeSet::new();
         let mut deferred = BTreeSet::new();
+        let mut action_required = BTreeSet::new();
         let mut interrupted = false;
         let bound = self.config.agents.max_workers + self.config.resources.max_workloads;
         loop {
@@ -222,6 +267,7 @@ impl Controller<'_> {
                 }
                 if !ready(task, &states)
                     || deferred.contains(task.id.as_str())
+                    || action_required.contains(task.id.as_str())
                     || running.len() as u32 >= bound
                 {
                     continue;
@@ -236,7 +282,23 @@ impl Controller<'_> {
                 if finalized {
                     continue;
                 }
-                return store.report();
+                let report=store.report()?;
+                if !self.supervised || deferred.is_empty() || !action_required.is_empty() || report.tasks.iter().all(|task|task.state.terminal()) {return Ok(report);}
+                let period=Duration::from_secs(self.config.resources.monitor_interval_seconds);
+                tokio::select! {
+                    biased;
+                    signal=tokio::signal::ctrl_c(), if !interrupted=>{
+                        signal.map_err(|_|Error::new(ErrorCode::Io,"Could not install the orchestration interrupt handler."))?;
+                        store.request_cancel(None)?;let _=shutdown.send(true);interrupted=true;
+                    }
+                    sampled=async {tokio::time::sleep(period).await;execution::observe_idle(self.config,self.workspace).await}=>{
+                        if let Err(error)=sampled && error.code!=ErrorCode::ResourceDeferred {
+                            store.session_action("resource_observation_unavailable",&error.message)?;
+                            return store.report();
+                        }
+                    }
+                }
+                deferred.clear();continue;
             }
             let completed = tokio::select! {
                 biased;
@@ -253,11 +315,7 @@ impl Controller<'_> {
             };
             let (task, result) = completed;
             running.remove(task);
-            if result? {
-                deferred.clear();
-            } else {
-                deferred.insert(task);
-            }
+            match result?{Progress::Advanced=>deferred.clear(),Progress::Capacity=>{deferred.insert(task);},Progress::ActionRequired=>{action_required.insert(task);}}
         }
         }.await;
         if result.is_err() {
@@ -273,7 +331,7 @@ impl Controller<'_> {
         &'a self,
         task: &'a Task,
         shutdown: watch::Receiver<bool>,
-    ) -> (&'a str, Result<bool>) {
+    ) -> (&'a str, Result<Progress>) {
         let run = async {
             let mut store = Store::open(self.config, self.session)?;
             let (signal, cancel) = watch::channel(false);
@@ -304,14 +362,36 @@ impl Controller<'_> {
         (&task.id, run)
     }
 
-    fn finish_error(&self, store: &mut Store, task: &Task, error: &Error) -> Result<bool> {
+    fn finish_error(&self, store: &mut Store, task: &Task, error: &Error) -> Result<Progress> {
         let status = store.load(&task.id)?;
         if error.code == ErrorCode::ResourceDeferred {
             store.defer(&task.id, &error.message, None)?;
-            return Ok(false);
+            return Ok(Progress::Capacity);
         }
         if error.code == ErrorCode::Registry || error.code == ErrorCode::InvalidTransition {
             return Err(Error::new(error.code, error.message.clone()));
+        }
+        let action = match error.code {
+            ErrorCode::ProviderUnavailable => Some("provider_unavailable"),
+            ErrorCode::DockerUnavailable | ErrorCode::DockerFailed => {
+                Some("validation_environment_unavailable")
+            }
+            ErrorCode::ScopeViolation => Some("worker_scope_violation"),
+            ErrorCode::UnsafeResource => Some("unverified_resource"),
+            ErrorCode::InvalidWorkspace
+            | ErrorCode::InvalidConfig
+            | ErrorCode::InvalidPlan
+            | ErrorCode::DirtyRepository
+            | ErrorCode::GitUnavailable
+            | ErrorCode::GitFailed => Some("task_environment_unavailable"),
+            _ => None,
+        };
+        if self.supervised
+            && matches!(status.state, State::Queued | State::Waiting)
+            && let Some(code) = action
+        {
+            store.action_required(&task.id, code, &error.message)?;
+            return Ok(Progress::ActionRequired);
         }
         let next = if error.code == ErrorCode::Cancelled {
             State::Cancelled
@@ -328,10 +408,11 @@ impl Controller<'_> {
             next,
             Update {
                 detail: Some(&error.message),
+                action_required: action,
                 ..Update::default()
             },
         )?;
-        Ok(true)
+        Ok(Progress::Advanced)
     }
 
     async fn perform(
@@ -339,7 +420,7 @@ impl Controller<'_> {
         store: &mut Store,
         task: &Task,
         cancel: watch::Receiver<bool>,
-    ) -> Result<bool> {
+    ) -> Result<Progress> {
         let mut record = store.load(&task.id)?;
         if *cancel.borrow() || record.cancel_requested {
             return Err(cancel_error());
@@ -370,22 +451,24 @@ impl Controller<'_> {
                 ..Update::default()
             })?;
             if next == State::Failed {
-                return Ok(true);
+                return Ok(Progress::Advanced);
             }
             record = store.load(&task.id)?;
         }
         let revision = if record.state == State::Queued {
             let dependencies = store.tasks()?;
             for required in &task.requires_source {
-                let commit = dependencies[required]
-                    .result_commit
-                    .as_deref()
-                    .ok_or_else(|| {
-                        plan::invalid("A prerequisite result revision is unavailable.")
-                    })?;
+                let Some(commit) = dependencies[required].result_commit.as_deref() else {
+                    store.action_required(
+                        &task.id,
+                        "prerequisite_revision_unavailable",
+                        "A prerequisite result revision is unavailable.",
+                    )?;
+                    return Ok(Progress::ActionRequired);
+                };
                 if !workspace::includes(&source, commit, self.config).await? {
-                    store.defer(&task.id, "The assigned worker revision does not contain a required prerequisite commit.", None)?;
-                    return Ok(false);
+                    store.action_required(&task.id,"source_prerequisite_missing","The assigned worker revision does not contain a required prerequisite commit.")?;
+                    return Ok(Progress::ActionRequired);
                 }
             }
             let packet = packet(self, task, &source, &dependencies)?;
@@ -398,7 +481,7 @@ impl Controller<'_> {
                         "Provider admission deferred by host resource policy.",
                         None,
                     )?;
-                    Ok(false)
+                    Ok(Progress::Capacity)
                 };
             }
             if !store.claim(task, self.config, &source.revision)? {
@@ -407,7 +490,7 @@ impl Controller<'_> {
                     "Provider admission deferred by the active worker limit.",
                     None,
                 )?;
-                return Ok(false);
+                return Ok(Progress::Capacity);
             }
             let view = workspace::View::create(&source, self.config).await?;
             let proposal = self
@@ -440,6 +523,7 @@ impl Controller<'_> {
                 State::Waiting,
                 Update {
                     revision: Some(&revision),
+                    detail: Some("Awaiting managed validation admission."),
                     ..Update::default()
                 },
             )?;
@@ -520,7 +604,7 @@ impl Controller<'_> {
                     },
                 )?;
             }
-            return Ok(false);
+            return Ok(Progress::Capacity);
         }
         let (next, detail) = if cancelled {
             (State::Cancelled, "Managed validation was cancelled.")
@@ -544,7 +628,7 @@ impl Controller<'_> {
                 ..Update::default()
             },
         )?;
-        Ok(true)
+        Ok(Progress::Advanced)
     }
 }
 
@@ -564,15 +648,7 @@ async fn wait_for_cancel(store: &mut Store, task: &str) -> Result<()> {
 }
 
 async fn provider_admission(config: &Config, workspace: &Path) -> Result<bool> {
-    let resources = execution::status(config)?;
-    if resources.reserved.workloads > 0
-        && resources.engines.iter().any(|engine| {
-            !matches!(
-                engine.report.state,
-                PressureState::Normal | PressureState::Recovery
-            )
-        })
-    {
+    if !execution::provider_admission_allowed(config)? {
         return Ok(false);
     }
     let host = host::discover().await;
@@ -592,15 +668,16 @@ async fn provider_admission(config: &Config, workspace: &Path) -> Result<bool> {
         .utilization_percent
         .as_value()
         .is_some_and(|usage| *usage < f64::from(config.resources.cpu_soft_percent));
-    let disk_ok = [workspace, std::env::temp_dir().as_path()]
-        .into_iter()
-        .all(|path| {
-            storage::fs_measurement(path).is_some_and(|disk| {
-                disk.available_bytes
-                    > u64::from(config.storage.minimum_free_space_gb) * 1_000_000_000
-                    && disk.used_percent < f64::from(config.storage.soft_limit_percent)
-            })
-        });
+    let temporary = config
+        .project
+        .as_ref()
+        .map_or_else(std::env::temp_dir, crate::project::Project::temporary_root);
+    let disk_ok = [workspace, temporary.as_path()].into_iter().all(|path| {
+        storage::fs_measurement(path).is_some_and(|disk| {
+            disk.available_bytes > u64::from(config.storage.minimum_free_space_gb) * 1_000_000_000
+                && disk.used_percent < f64::from(config.storage.soft_limit_percent)
+        })
+    });
     Ok(memory_ok && cpu_ok && disk_ok)
 }
 

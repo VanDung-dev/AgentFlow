@@ -223,15 +223,57 @@ impl Store {
     }
 
     pub fn progress(&mut self, candidate: &Candidate) -> Result<()> {
+        use crate::execution::journal::{self, Kind, Severity, Subject};
         let session = self.session.to_string();
-        if self.db().execute(
+        let tx = self.db().transaction().map_err(sql)?;
+        let previous: String = tx
+            .query_row(
+                "SELECT state FROM integration_candidates WHERE id=?1 AND session=?2",
+                params![candidate.id.to_string(), session],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if tx.execute(
             "UPDATE integration_candidates SET next_member=?3,revision=?4,state=?5,updated_at=unixepoch()
              WHERE id=?1 AND session=?2 AND next_member<=?3 AND state!='merged'",
             params![candidate.id.to_string(), session, candidate.next_member as u32, candidate.revision, candidate.state.key()],
         ).map_err(sql)? != 1 {
             return Err(registry("Could not persist integration progress."));
         }
-        Ok(())
+        if previous != candidate.state.key() {
+            let subject = Subject {
+                session: Some(&session),
+                revision: Some(&candidate.revision),
+                ..Default::default()
+            };
+            journal::emit(
+                &tx,
+                Kind::IntegrationState,
+                if candidate.state == super::model::CandidateState::Conflicted {
+                    Severity::Warning
+                } else {
+                    Severity::Info
+                },
+                subject,
+                None,
+                serde_json::json!({"candidate_id":candidate.id,"previous":previous,"state":candidate.state,"next_member":candidate.next_member}),
+            )?;
+            if candidate.state == super::model::CandidateState::Conflicted {
+                journal::emit(
+                    &tx,
+                    Kind::SessionActionRequired,
+                    Severity::Warning,
+                    Subject {
+                        session: Some(&session),
+                        revision: Some(&candidate.revision),
+                        ..Default::default()
+                    },
+                    Some("integration_conflict"),
+                    serde_json::json!({"candidate_id":candidate.id,"detail":"The integration workspace requires conflict resolution.","report":{"session_id":session}}),
+                )?;
+            }
+        }
+        tx.commit().map_err(sql)
     }
 }
 

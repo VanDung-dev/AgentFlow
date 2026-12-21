@@ -190,6 +190,22 @@ impl<'a> Monitor<'a> {
         Ok(sample)
     }
 
+    async fn observe(&mut self, registry: &mut Registry) -> Result<Report> {
+        let sample = self.sample(registry).await?;
+        registry.observe(&self.docker.engine.id, sample, self.config)
+    }
+
+    pub async fn admission_sample(&mut self, registry: &mut Registry) -> Result<Report> {
+        let report = self.observe(registry).await?;
+        if report.pressure.level() == Level::Critical {
+            self.enforce_victim(registry).await?;
+        }
+        if report.pressure.storage >= Level::Pressure && self.config.storage.auto_cleanup {
+            self.sweep(registry).await?;
+        }
+        Ok(report)
+    }
+
     pub async fn supervise(
         &mut self,
         registry: &mut Registry,
@@ -224,8 +240,7 @@ impl<'a> Monitor<'a> {
                 sweep_at = Some(Instant::now());
             }
             interval.tick().await;
-            let sample = self.sample(registry).await?;
-            report = registry.observe(&run.engine, sample, self.config)?;
+            report = self.observe(registry).await?;
             if report.pressure.telemetry == Level::Normal {
                 unobserved_at = None;
             } else if unobserved_at.get_or_insert_with(Instant::now).elapsed()

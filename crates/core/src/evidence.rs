@@ -552,7 +552,18 @@ fn redact(policy: &Policy, bytes: &[u8]) -> String {
 fn record(registry: &mut Registry, run: Uuid, reference: &Reference) -> Result<()> {
     let tx = registry.connection().transaction().map_err(sql)?;
     tx.execute("INSERT INTO evidence_files(run,kind,relative_path,sha256,size,format,status,detail,required,pinned) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![run.to_string(),reference.kind,reference.relative_path.as_ref().map(|path|utf8(path)).transpose()?,reference.sha256,reference.size.map(timestamp),reference.format,reference.status,reference.detail,reference.required,reference.pinned]).map_err(sql)?;
-    tx.execute("INSERT INTO project_events(event_type,recorded_at_ms,run,payload) VALUES('evidence.availability',?1,?2,?3)",params![timestamp(now_ms()),run.to_string(),serde_json::to_string(reference).map_err(|_|invalid("Could not encode evidence event."))?]).map_err(sql)?;
+    crate::execution::journal::emit_run(
+        &tx,
+        &run.to_string(),
+        crate::execution::journal::Kind::EvidenceAvailability,
+        if reference.status == "unavailable" {
+            crate::execution::journal::Severity::Warning
+        } else {
+            crate::execution::journal::Severity::Info
+        },
+        (reference.status == "unavailable").then_some("evidence_unavailable"),
+        serde_json::to_value(reference).map_err(|_| invalid("Could not encode evidence event."))?,
+    )?;
     tx.commit().map_err(sql)
 }
 
@@ -1380,7 +1391,14 @@ pub fn pin(config: &Config, run: Uuid) -> Result<usize> {
         return Err(invalid("Run is not registered in the selected project."));
     }
     let count=tx.execute("UPDATE evidence_files SET pinned=1 WHERE run=?1 AND status IN ('available','truncated')",[run.to_string()]).map_err(sql)?;
-    tx.execute("INSERT INTO project_events(event_type,recorded_at_ms,run,payload) VALUES('evidence.pinned',?1,?2,?3)",params![timestamp(now_ms()),run.to_string(),json!({"pinned":count}).to_string()]).map_err(sql)?;
+    crate::execution::journal::emit_run(
+        &tx,
+        &run.to_string(),
+        crate::execution::journal::Kind::EvidencePinned,
+        crate::execution::journal::Severity::Info,
+        None,
+        json!({"pinned":count}),
+    )?;
     tx.commit().map_err(sql)?;
     Ok(count)
 }
@@ -1444,7 +1462,15 @@ pub fn gc(config: &Config, apply: bool) -> Result<Retention> {
                 if updated != 1 {
                     continue;
                 }
-                tx.execute("INSERT INTO project_events(event_type,recorded_at_ms,run,payload) VALUES('evidence.retention_intent',?1,?2,?3)",params![timestamp(now_ms()),id,serde_json::to_string(&reference).map_err(|_|invalid("Could not encode retention event."))?]).map_err(sql)?;
+                crate::execution::journal::emit_run(
+                    &tx,
+                    &id,
+                    crate::execution::journal::Kind::EvidenceRetentionIntent,
+                    crate::execution::journal::Severity::Info,
+                    None,
+                    serde_json::to_value(&reference)
+                        .map_err(|_| invalid("Could not encode retention event."))?,
+                )?;
                 tx.commit().map_err(sql)?;
             }
             if !missing {
@@ -1457,7 +1483,15 @@ pub fn gc(config: &Config, apply: bool) -> Result<Retention> {
             reference.detail = Some("Removed by explicit retention cleanup".into());
             let tx = registry.connection().transaction().map_err(sql)?;
             tx.execute("UPDATE evidence_files SET status='purged',detail=?3 WHERE run=?1 AND kind=?2 AND status='purging'",params![id,kind,reference.detail]).map_err(sql)?;
-            tx.execute("INSERT INTO project_events(event_type,recorded_at_ms,run,payload) VALUES('evidence.retention',?1,?2,?3)",params![timestamp(now_ms()),id,serde_json::to_string(&reference).map_err(|_|invalid("Could not encode retention event."))?]).map_err(sql)?;
+            crate::execution::journal::emit_run(
+                &tx,
+                &id,
+                crate::execution::journal::Kind::EvidenceRetention,
+                crate::execution::journal::Severity::Info,
+                None,
+                serde_json::to_value(&reference)
+                    .map_err(|_| invalid("Could not encode retention event."))?,
+            )?;
             tx.commit().map_err(sql)?;
         }
         eligible.push(reference);

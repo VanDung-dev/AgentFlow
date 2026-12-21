@@ -2,12 +2,16 @@ use std::{collections::BTreeMap, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
     config::Config,
     error::{Error, ErrorCode, Result},
-    execution::registry::Registry,
+    execution::{
+        journal::{self, Kind, Severity, Subject},
+        registry::Registry,
+    },
 };
 
 use super::plan::{Plan, Task};
@@ -128,6 +132,7 @@ pub(super) struct Update<'a> {
     pub thread: Option<&'a str>,
     pub validation_run: Option<&'a str>,
     pub detail: Option<&'a str>,
+    pub action_required: Option<&'a str>,
 }
 
 pub(super) struct Store {
@@ -168,7 +173,7 @@ impl Store {
             .db()
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES (?1,?2,?3,?4)",
+        let created=tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES (?1,?2,?3,?4)",
             params![session, manifest, digest, provider]).map_err(sql)?;
         let known: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1 AND manifest=?2 AND plan_digest=?3 AND provider=?4)",
@@ -185,6 +190,19 @@ impl Store {
                 "INSERT OR IGNORE INTO orchestration_tasks(session,id,worker,state,priority) VALUES (?1,?2,?3,'created',?4)",
                 params![session, task.id, task.worker, task.priority],
             ).map_err(sql)?;
+        }
+        if created != 0 {
+            journal::emit(
+                &tx,
+                Kind::SessionStarted,
+                Severity::Info,
+                Subject {
+                    session: Some(&session),
+                    ..Default::default()
+                },
+                None,
+                json!({"task_count":plan.tasks.len(),"provider":provider,"report":{"session_id":session}}),
+            )?;
         }
         tx.commit().map_err(sql)?;
         Ok(())
@@ -244,6 +262,7 @@ impl Store {
                 .map_err(sql)?
         };
         let mut interrupted = Vec::new();
+        let mut reconciled = 0;
         for task in tasks {
             let mut state = task.state;
             if state.in_flight() {
@@ -263,6 +282,7 @@ impl Store {
                         },
                     )?;
                     state = State::Crashed;
+                    reconciled += 1;
                 }
             }
             if apply && task.cancel_requested && !state.terminal() {
@@ -274,7 +294,21 @@ impl Store {
                     State::Cancelled,
                     &Update::default(),
                 )?;
+                reconciled += 1;
             }
+        }
+        if apply && reconciled != 0 {
+            journal::emit(
+                &tx,
+                Kind::SessionRecovered,
+                Severity::Warning,
+                Subject {
+                    session: Some(&session),
+                    ..Default::default()
+                },
+                Some("interrupted_coordinator"),
+                json!({"interrupted_tasks":interrupted,"report":{"session_id":session}}),
+            )?;
         }
         tx.commit().map_err(sql)?;
         Ok(interrupted)
@@ -340,8 +374,11 @@ impl Store {
                 ..Update::default()
             },
         )?;
-        tx.execute("UPDATE orchestration_tasks SET attempts=attempts+1,agent_limit=?3 WHERE session=?1 AND id=?2",
-            params![session, task.id, config.agents.max_workers]).map_err(sql)?;
+        tx.execute(
+            "UPDATE orchestration_tasks SET agent_limit=?3 WHERE session=?1 AND id=?2",
+            params![session, task.id, config.agents.max_workers],
+        )
+        .map_err(sql)?;
         tx.commit().map_err(sql)?;
         Ok(true)
     }
@@ -354,11 +391,34 @@ impl Store {
         } else {
             self.report()?;
         }
-        self.db().execute(
+        let tx = self
+            .db()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let pending = {
+            let mut stmt=tx.prepare(&format!("SELECT {TASK_COLUMNS} FROM orchestration_tasks WHERE session=?1 AND (?2 IS NULL OR id=?2) AND cancel_requested=0 AND state NOT IN ('passed','failed','cancelled','blocked')")).map_err(sql)?;
+            stmt.query_map(params![session, task], task_row)
+                .map_err(sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql)?
+        };
+        let count=tx.execute(
             "UPDATE orchestration_tasks SET cancel_requested=1 WHERE session=?1 AND (?2 IS NULL OR id=?2)
              AND state NOT IN ('passed','failed','cancelled','blocked')",
             params![session, task],
-        ).map_err(sql)
+        ).map_err(sql)?;
+        for task in pending {
+            journal::emit(
+                &tx,
+                Kind::TaskCancellationRequested,
+                Severity::Warning,
+                task_subject(&tx, &session, &task)?,
+                Some("operator_cancellation"),
+                json!({"state":task.state,"report":{"session_id":session}}),
+            )?;
+        }
+        tx.commit().map_err(sql)?;
+        Ok(count)
     }
 
     pub fn cancellation(&mut self, task: &str) -> Result<bool> {
@@ -373,10 +433,55 @@ impl Store {
     }
 
     pub fn defer(&mut self, task: &str, reason: &str, validation_run: Option<&str>) -> Result<()> {
+        self.record_deferral(task, "resource_capacity", reason, validation_run, false)
+    }
+
+    pub fn action_required(&mut self, task: &str, code: &str, reason: &str) -> Result<()> {
+        self.record_deferral(task, code, reason, None, true)
+    }
+
+    pub fn session_action(&mut self, code: &str, reason: &str) -> Result<()> {
+        self.registry
+            .publish_session_action(self.session, code, reason)
+    }
+
+    fn record_deferral(
+        &mut self,
+        task: &str,
+        code: &str,
+        reason: &str,
+        validation_run: Option<&str>,
+        action: bool,
+    ) -> Result<()> {
         let session = self.session.to_string();
-        self.db().execute("UPDATE orchestration_tasks SET detail=?3,validation_run=coalesce(?4,validation_run)
+        let tx = self
+            .db()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let before = current(&tx, &session, task)?;
+        let changed=tx.execute("UPDATE orchestration_tasks SET detail=?3,validation_run=coalesce(?4,validation_run)
             WHERE session=?1 AND id=?2 AND state IN ('queued','waiting')",
             params![session, task, reason, validation_run]).map_err(sql)?;
+        if changed != 0
+            && (action
+                || before.detail.as_deref() != Some(reason)
+                || validation_run.is_some_and(|run| before.validation_run.as_deref() != Some(run)))
+        {
+            let after = current(&tx, &session, task)?;
+            journal::emit(
+                &tx,
+                if action {
+                    Kind::SessionActionRequired
+                } else {
+                    Kind::TaskDeferred
+                },
+                Severity::Warning,
+                task_subject(&tx, &session, &after)?,
+                Some(code),
+                json!({"state":after.state,"detail":reason,"validation_run":after.validation_run,"report":{"session_id":session}}),
+            )?;
+        }
+        tx.commit().map_err(sql)?;
         Ok(())
     }
 }
@@ -431,6 +536,7 @@ fn change(
         "UPDATE orchestration_tasks SET state=?3,source_commit=coalesce(?4,source_commit),
          result_commit=coalesce(?5,result_commit),provider_thread=coalesce(?6,provider_thread),
          validation_run=coalesce(?7,validation_run),detail=?8,updated_at=unixepoch(),
+         attempts=attempts+CASE WHEN ?3='running' THEN 1 ELSE 0 END,
          validation_attempts=validation_attempts+CASE WHEN ?3='building' THEN 1 ELSE 0 END WHERE session=?1 AND id=?2",
         params![session, task, next.key(), detail.source, detail.revision, detail.thread, detail.validation_run, detail.detail],
     ).map_err(sql)?;
@@ -439,7 +545,92 @@ fn change(
         params![session, task, previous.key(), next.key()],
     )
     .map_err(sql)?;
+    let after = current(db, session, task)?;
+    let severity = match next {
+        State::Failed | State::Blocked => Severity::Error,
+        State::Cancelled | State::Crashed => Severity::Warning,
+        _ => Severity::Info,
+    };
+    journal::emit(
+        db,
+        if next.terminal() {
+            Kind::TaskCompleted
+        } else {
+            Kind::TaskTransition
+        },
+        severity,
+        task_subject(db, session, &after)?,
+        Some(if next.terminal() {
+            "task_terminal"
+        } else {
+            "task_state_changed"
+        }),
+        json!({"previous":previous,"state":next,"attempts":after.attempts,"validation_attempts":after.validation_attempts,"cancel_requested":after.cancel_requested,"detail":after.detail,"source_revision":after.source_commit,"result_revision":after.result_commit,"validation_run":after.validation_run,"report":{"session_id":session}}),
+    )?;
+    if let Some(code) = detail.action_required {
+        journal::emit(
+            db,
+            Kind::SessionActionRequired,
+            Severity::Warning,
+            task_subject(db, session, &after)?,
+            Some(code),
+            json!({"state":next,"detail":after.detail,"validation_run":after.validation_run,"report":{"session_id":session}}),
+        )?;
+    }
+    if next.terminal() {
+        let id = Uuid::parse_str(session)
+            .map_err(|_| registry("Invalid orchestration session identity."))?;
+        if let Some(outcome) = journal::terminal_outcome(db, id)? {
+            let published:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM project_events WHERE session=?1 AND event_type='session.completed')",[session],|row|row.get(0)).map_err(sql)?;
+            if !published {
+                journal::emit(
+                    db,
+                    Kind::SessionCompleted,
+                    match outcome {
+                        0 => Severity::Info,
+                        130 => Severity::Warning,
+                        _ => Severity::Error,
+                    },
+                    Subject {
+                        session: Some(session),
+                        ..Default::default()
+                    },
+                    Some("all_tasks_terminal"),
+                    json!({"exit_code":outcome,"report":{"session_id":session}}),
+                )?;
+            }
+        }
+    }
     Ok(())
+}
+
+fn task_subject<'a>(
+    db: &Connection,
+    session: &'a str,
+    task: &'a TaskStatus,
+) -> Result<Subject<'a>> {
+    let run = if let Some(run) = task.validation_run.as_deref() {
+        let known: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+                [run],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        known.then_some(run)
+    } else {
+        None
+    };
+    Ok(Subject {
+        session: Some(session),
+        task: Some(&task.id),
+        attempt: Some(task.attempts),
+        run,
+        revision: task
+            .result_commit
+            .as_deref()
+            .or(task.source_commit.as_deref()),
+    })
 }
 
 fn registry(message: &'static str) -> Error {

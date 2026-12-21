@@ -69,6 +69,117 @@ fn identity(source: &Source, worker: usize) -> RunIdentity {
 }
 
 #[test]
+fn pressure_journal_coalesces_samples_and_records_recovery_ramp() {
+    let fixture = tempfile::tempdir().unwrap();
+    let directory = fixture.path().join("state");
+    let mut registry = Registry::open(Some(&directory), true).unwrap();
+    let config = Config::default();
+    let session = Uuid::new_v4();
+    registry
+        .observe("fixture", healthy(1_000), &config)
+        .unwrap();
+    let mut critical = healthy(4_000);
+    critical.host_cpu_used_percent = Some(99.0);
+    registry
+        .observe("fixture", critical.clone(), &config)
+        .unwrap();
+    critical.measured_at_ms = 7_000;
+    critical.engine_load_sampled_at_ms = Some(7_000);
+    registry.observe("fixture", critical, &config).unwrap();
+    let events = registry.events_after(session, 0, 100).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].payload["state"], "critical");
+    assert_eq!(events[1].payload["effective_docker_workloads"], 0);
+    for at in [
+        10_000, 13_000, 16_000, 19_000, 22_000, 25_000, 28_000, 31_000, 34_000,
+    ] {
+        registry.observe("fixture", healthy(at), &config).unwrap();
+    }
+    let events = registry
+        .events_after(session, events[1].sequence, 100)
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.payload["state"] == "recovery"
+                && event.payload["effective_docker_workloads"] == 1)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.payload["state"] == "recovery"
+                && event.payload["effective_docker_workloads"] == 2)
+    );
+    assert_eq!(events.last().unwrap().payload["state"], "normal");
+}
+
+#[test]
+fn journal_upgrade_preserves_phase_eight_cursor_and_backfills_terminal_session() {
+    let fixture = tempfile::tempdir().unwrap();
+    let directory = fixture.path().join("state");
+    let mut registry = Registry::open(Some(&directory), true).unwrap();
+    let session = Uuid::new_v4();
+    let run = Uuid::new_v4();
+    let project = Uuid::new_v4();
+    let db = registry.connection();
+    db.execute(
+        "INSERT INTO projects VALUES(?1,'/fixture/.git')",
+        [project.to_string()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO sessions(id,project,repo,base,manifest) VALUES(?1,?2,'/fixture','base','manifest')",params![session.to_string(),project.to_string()]).unwrap();
+    db.execute(
+        "INSERT INTO workers VALUES(?1,'worker-01','workspace','branch')",
+        [session.to_string()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO runs(id,engine,project,session,worker,revision,snapshot,base_image,limits,build_script,test_script,state) VALUES(?1,'engine',?2,?3,'worker-01','revision','snapshot','image','{}','build.sh','test.sh','finished')",params![run.to_string(),project.to_string(),session.to_string()]).unwrap();
+    db.execute("INSERT INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES(?1,'manifest','digest','codex')",[session.to_string()]).unwrap();
+    db.execute("INSERT INTO orchestration_tasks(session,id,worker,priority,state) VALUES(?1,'task','worker-01',50,'passed')",[session.to_string()]).unwrap();
+    db.execute("INSERT INTO orchestration_events(session,task,old_state,new_state) VALUES(?1,'task','testing','passed')",[session.to_string()]).unwrap();
+    db.execute_batch("DROP TABLE project_events; CREATE TABLE project_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,schema_version INTEGER NOT NULL DEFAULT 1,event_type TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,run TEXT NOT NULL REFERENCES runs(id),payload TEXT NOT NULL) STRICT; PRAGMA user_version=6;").unwrap();
+    db.execute("INSERT INTO project_events(sequence,event_type,recorded_at_ms,run,payload) VALUES(7,'evidence.availability',1000,?1,'{\"status\":\"available\"}')",[run.to_string()]).unwrap();
+    drop(registry);
+    let mut registry = Registry::open(Some(&directory), false).unwrap();
+    let events = registry.events_after(session, 0, 100).unwrap();
+    assert_eq!(events[0].sequence, 7);
+    assert_eq!(events[0].run_id.as_deref(), Some(run.to_string().as_str()));
+    assert_eq!(events[1].event_type, "task.completed");
+    assert_eq!(events[2].event_type, "session.completed");
+    assert!(
+        events
+            .iter()
+            .all(|event| event.project_id.as_deref() == Some(project.to_string().as_str()))
+    );
+    registry
+        .connection()
+        .execute(
+            "INSERT INTO projects VALUES(?1,'/foreign/.git')",
+            [Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+    let replay = registry.events_after(session, 0, 100).unwrap();
+    assert_eq!(
+        serde_json::to_value(&replay).unwrap(),
+        serde_json::to_value(&events).unwrap()
+    );
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    );
+    let cursor = events.last().unwrap().sequence;
+    drop(registry);
+    let reopened = Registry::open(Some(&directory), false).unwrap();
+    assert!(
+        reopened
+            .events_after(session, cursor, 100)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn concurrent_admission_respects_budget_and_critical_pressure_targets_low_priority() {
     let fixture = tempfile::tempdir().unwrap();
     let state = fixture.path().join("state");
@@ -124,6 +235,21 @@ fn concurrent_admission_respects_budget_and_critical_pressure_targets_low_priori
         Some("memory")
     );
     assert_eq!(registry.cancel_axis(higher).unwrap(), None);
+    let events = registry
+        .events_after(source.session.session_id, 0, 100)
+        .unwrap();
+    let cancellation = events
+        .iter()
+        .find(|event| {
+            event
+                .reason
+                .as_ref()
+                .is_some_and(|reason| reason.code == "critical_pressure_cancellation")
+        })
+        .unwrap();
+    assert_eq!(cancellation.run_id.as_deref(), Some(lower.run.as_str()));
+    assert_eq!(cancellation.payload["resource"], "memory");
+    assert!(matches!(cancellation.severity, Severity::Critical));
     registry
         .observe("test-engine", sample.clone(), &config)
         .unwrap();

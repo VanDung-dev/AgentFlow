@@ -334,10 +334,25 @@ fn assessments(registry: &mut Registry, apply: bool) -> Result<Vec<Assessment>> 
                 active: lease.is_none(),
             });
             if apply && lease.is_some() {
-                registry.connection().execute(
+                let tx = registry.connection().transaction().map_err(sql)?;
+                let changed=tx.execute(
                     "UPDATE quality_assessments SET interrupted_at=unixepoch() WHERE id=?1 AND finished_at IS NULL AND interrupted_at IS NULL",
                     [&id],
                 ).map_err(sql)?;
+                if changed != 0 {
+                    crate::execution::journal::emit(
+                        &tx,
+                        crate::execution::journal::Kind::SessionRecovered,
+                        crate::execution::journal::Severity::Warning,
+                        crate::execution::journal::Subject {
+                            session: Some(&session),
+                            ..Default::default()
+                        },
+                        Some("quality_assessment_interrupted"),
+                        serde_json::json!({"assessment_id":id,"report":{"session_id":session}}),
+                    )?;
+                }
+                tx.commit().map_err(sql)?;
             }
         }
     }

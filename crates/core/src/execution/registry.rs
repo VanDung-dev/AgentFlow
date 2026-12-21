@@ -10,6 +10,7 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
@@ -18,7 +19,11 @@ use crate::{
     resources::{Budget, Level, Report, Reservation, Sample, deferred},
 };
 
-use super::{Evidence, RunIdentity, snapshot::Source};
+use super::{
+    Evidence, RunIdentity,
+    journal::{self, Kind, Severity, Subject},
+    snapshot::Source,
+};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -136,7 +141,7 @@ impl Registry {
             2 => migration
                 .execute_batch(include_str!("../orchestration/schema.sql"))
                 .map_err(sql_error)?,
-            3..=6 => {}
+            3..=7 => {}
             _ => {
                 return Err(registry_error(
                     "Unsupported or uninitialized execution registry schema.",
@@ -156,6 +161,11 @@ impl Registry {
         if version < 6 {
             migration
                 .execute_batch(include_str!("../evidence.sql"))
+                .map_err(sql_error)?;
+        }
+        if version < 7 {
+            migration
+                .execute_batch(include_str!("journal.sql"))
                 .map_err(sql_error)?;
         }
         if let Some(project) = crate::project::read_binding(&directory)? {
@@ -195,6 +205,68 @@ impl Registry {
 
     pub(crate) fn connection(&mut self) -> &mut Connection {
         &mut self.db
+    }
+
+    pub(crate) fn event_session_registered(&self, session: Uuid) -> Result<bool> {
+        journal::session_registered(&self.db, session)
+    }
+    pub(crate) fn events_after(
+        &self,
+        session: Uuid,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<journal::Event>> {
+        journal::read(&self.db, session, after, limit)
+    }
+    pub(crate) fn event_terminal_outcome(&self, session: Uuid) -> Result<Option<u8>> {
+        journal::terminal_outcome(&self.db, session)
+    }
+
+    pub(crate) fn provider_admission_allowed(&self, config: &Config) -> Result<bool> {
+        let (reserved, _) = totals(&self.db)?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT current_json FROM resource_status")
+            .map_err(sql_error)?;
+        let reports = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_error)?;
+        let at = crate::resources::now_ms();
+        for report in reports {
+            let report: Report =
+                serde_json::from_str(&report.map_err(sql_error)?).map_err(json_error)?;
+            if (reserved.workloads > 0
+                || at.saturating_sub(report.sample.measured_at_ms)
+                    <= config.resources.monitor_interval_seconds * 3000)
+                && !matches!(
+                    report.state,
+                    crate::resources::State::Normal | crate::resources::State::Recovery
+                )
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn publish_session_action(
+        &self,
+        session: Uuid,
+        code: &str,
+        detail: &str,
+    ) -> Result<()> {
+        let id = session.to_string();
+        journal::emit(
+            &self.db,
+            Kind::SessionActionRequired,
+            Severity::Warning,
+            Subject {
+                session: Some(&id),
+                ..Default::default()
+            },
+            Some(code),
+            json!({"detail":detail,"report":{"session_id":id}}),
+        )
     }
 
     pub(crate) fn exclusive(&self) -> Result<()> {
@@ -419,6 +491,14 @@ impl Registry {
             }
         }
         let report = Report::evaluate(sample, previous.as_ref(), config);
+        let changed = previous.as_ref().is_none_or(|old| {
+            old.state != report.state
+                || old.pressure.cpu != report.pressure.cpu
+                || old.pressure.memory != report.pressure.memory
+                || old.pressure.storage != report.pressure.storage
+                || old.pressure.telemetry != report.pressure.telemetry
+                || old.capacity.workloads != report.capacity.workloads
+        });
         let json = serde_json::to_string(&report).map_err(json_error)?;
         tx.execute(
             "INSERT INTO resource_status VALUES (?1,?2,?2,?3)
@@ -432,15 +512,30 @@ impl Registry {
                 json,
                 sql_i64(report.sample.measured_at_ms)?,
                 sql_i64(config.resources.report_interval_seconds * 1000)?,
-                previous
-                    .as_ref()
-                    .is_none_or(|old| old.state != report.state)
+                changed
             ],
         )
         .map_err(sql_error)?;
+        if changed {
+            let severity = match report.state {
+                crate::resources::State::Critical => Severity::Critical,
+                crate::resources::State::Pressure | crate::resources::State::Throttled => {
+                    Severity::Warning
+                }
+                _ => Severity::Info,
+            };
+            journal::emit(
+                &tx,
+                Kind::ResourcePressure,
+                severity,
+                Subject::default(),
+                Some("resource_admission_changed"),
+                json!({"engine":engine,"state":report.state,"previous_state":previous.as_ref().map(|old|old.state),"pressure":report.pressure,"observed_at_ms":report.sample.measured_at_ms,"sample_age_ms":crate::resources::now_ms().saturating_sub(report.sample.measured_at_ms),"capacity":report.capacity,"configured_max_workers":config.agents.max_workers,"provider_pressure_ceiling":if matches!(report.state,crate::resources::State::Normal|crate::resources::State::Recovery){config.agents.max_workers}else{0},"configured_max_workloads":config.resources.max_workloads,"effective_docker_workloads":report.capacity.workloads}),
+            )?;
+        }
         if report.pressure.level() == Level::Critical {
             let axis = report.pressure.critical_axis();
-            tx.execute(
+            let selected=tx.execute(
                 "UPDATE reservations SET cancel_axis=?2 WHERE run=(
                    SELECT a.run FROM reservations a JOIN runs r ON r.id=a.run
                    WHERE a.released_at IS NULL AND r.state='running' AND r.engine=?1 AND a.cancel_axis IS NULL
@@ -451,6 +546,17 @@ impl Registry {
                    LIMIT 1)",
                 params![engine, axis],
             ).map_err(sql_error)?;
+            if selected != 0 {
+                let run:String=tx.query_row("SELECT a.run FROM reservations a JOIN runs r ON r.id=a.run WHERE r.engine=?1 AND r.state='running' AND a.released_at IS NULL AND a.cancel_axis IS NOT NULL LIMIT 1",[engine],|row|row.get(0)).map_err(sql_error)?;
+                journal::emit_run(
+                    &tx,
+                    &run,
+                    Kind::ResourceProtection,
+                    Severity::Critical,
+                    Some("critical_pressure_cancellation"),
+                    json!({"resource":axis,"severity":"critical","sample_age_ms":crate::resources::now_ms().saturating_sub(report.sample.measured_at_ms),"capacity":report.capacity,"action":"cancel"}),
+                )?;
+            }
         }
         tx.commit().map_err(sql_error)?;
         Ok(report)
@@ -506,12 +612,21 @@ impl Registry {
         action: &str,
         value: u32,
     ) -> Result<()> {
-        self.db
-            .execute(
-                "INSERT INTO control_events(run,role,action,value) VALUES (?1,?2,?3,?4)",
-                params![run.run, role, action, value],
-            )
-            .map_err(sql_error)?;
+        let tx = self.db.unchecked_transaction().map_err(sql_error)?;
+        tx.execute(
+            "INSERT INTO control_events(run,role,action,value) VALUES (?1,?2,?3,?4)",
+            params![run.run, role, action, value],
+        )
+        .map_err(sql_error)?;
+        journal::emit_run(
+            &tx,
+            &run.run,
+            Kind::ResourceProtection,
+            Severity::Warning,
+            Some("workload_control_updated"),
+            json!({"role":role,"action":action,"value":value}),
+        )?;
+        tx.commit().map_err(sql_error)?;
         Ok(())
     }
 
@@ -696,12 +811,59 @@ impl Registry {
     }
 
     pub fn finish(&self, run: &RunIdentity, state: &str) -> Result<()> {
-        self.db
+        let tx = self.db.unchecked_transaction().map_err(sql_error)?;
+        let changed = tx
             .execute(
                 "UPDATE runs SET state=?2, finished_at=unixepoch() WHERE id=?1 AND state='running'",
                 params![run.run, state],
             )
             .map_err(sql_error)?;
+        if changed != 0 {
+            let phase = |name: &str| -> Result<Option<serde_json::Value>> {
+                let value: Option<String> = tx
+                    .query_row(
+                        "SELECT result FROM evidence WHERE run=?1 AND phase=?2",
+                        params![run.run, name],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_error)?;
+                value
+                    .map(|value| serde_json::from_str(&value).map_err(json_error))
+                    .transpose()
+            };
+            let build = phase("build")?;
+            let test = phase("test")?;
+            let failed = build
+                .as_ref()
+                .and_then(|value| value.get("status"))
+                .and_then(serde_json::Value::as_str)
+                != Some("passed")
+                || test
+                    .as_ref()
+                    .and_then(|value| value.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some("passed");
+            journal::emit_run(
+                &tx,
+                &run.run,
+                Kind::ValidationCompleted,
+                if state == "interrupted" {
+                    Severity::Warning
+                } else if failed {
+                    Severity::Error
+                } else {
+                    Severity::Info
+                },
+                Some(if state == "interrupted" {
+                    "validation_interrupted"
+                } else {
+                    "validation_process_finished"
+                }),
+                json!({"state":state,"build":build,"test":test,"evidence_reference":{"run_id":run.run},"cleanup_pending":true}),
+            )?;
+        }
+        tx.commit().map_err(sql_error)?;
         Ok(())
     }
 
