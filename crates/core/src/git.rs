@@ -67,22 +67,21 @@ impl Provenance {
     }
 
     pub(crate) fn valid(&self) -> bool {
-        let revision = |value: &str| {
-            matches!(value.len(), 40 | 64)
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        };
         self.source_checkout.is_absolute()
-            && revision(&self.pinned_base)
+            && valid_revision(&self.pinned_base)
             && self.source_branch.as_deref().is_none_or(valid_branch)
-            && self
-                .target
-                .as_ref()
-                .is_none_or(|target| valid_branch(&target.branch) && revision(&target.revision))
+            && self.target.as_ref().is_none_or(|target| {
+                valid_branch(&target.branch) && valid_revision(&target.revision)
+            })
     }
 }
 
+pub(crate) fn valid_revision(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 fn valid_branch(branch: &str) -> bool {
     !branch.is_empty()
         && !branch.starts_with('-')
@@ -173,10 +172,11 @@ impl Git {
         task: &str,
         branch: &str,
         revision: &str,
+        record_intent: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<String> {
         if paths
             .iter()
-            .any(|path| crate::project::contains_state(Path::new(path)))
+            .any(|path| crate::project_fs::contains_state(Path::new(path)))
         {
             return Err(Error::new(
                 ErrorCode::ScopeViolation,
@@ -203,7 +203,9 @@ impl Git {
             )
             .await?;
         if staged.is_empty() {
-            return self.head().await;
+            self.require_worker_head(branch, revision).await?;
+            record_intent(revision)?;
+            return Ok(revision.into());
         }
         if staged
             .split(|byte| *byte == 0)
@@ -216,21 +218,62 @@ impl Git {
             ));
         }
         self.require_worker_head(branch, revision).await?;
-        let mut commit = self.without_filters().await?;
-        commit
-            .args([
-                "-c",
-                "user.name=AgentFlow",
-                "-c",
-                "user.email=agentflow@example.invalid",
-                "commit",
-                "--quiet",
-                "--no-gpg-sign",
-                "--message",
-            ])
-            .arg(format!("AgentFlow task {task}"));
-        self.capture(commit, "worker commit").await?;
-        self.head().await
+        let tree = self.run(&["write-tree"], "scoped commit tree").await?;
+        let tree = process::single_line(&tree)
+            .map_err(|_| unsupported("Git returned an invalid staged tree."))?;
+        let message = format!("AgentFlow task {task}");
+        let commit = self
+            .run(
+                &[
+                    "-c",
+                    "user.name=AgentFlow",
+                    "-c",
+                    "user.email=agentflow@example.invalid",
+                    "commit-tree",
+                    tree,
+                    "-p",
+                    revision,
+                    "--no-gpg-sign",
+                    "-m",
+                    &message,
+                ],
+                "worker commit object",
+            )
+            .await?;
+        let commit = process::single_line(&commit)
+            .map_err(|_| unsupported("Git returned an invalid commit object."))?;
+        if !matches!(commit.len(), 40 | 64)
+            || !commit
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(unsupported("Git returned an invalid commit object."));
+        }
+        record_intent(commit)?;
+        self.require_worker_head(branch, revision).await?;
+        let current_tree = self
+            .run(&["write-tree"], "commit publication tree verification")
+            .await?;
+        if process::single_line(&current_tree).ok() != Some(tree) {
+            return Err(Error::new(
+                ErrorCode::ScopeViolation,
+                "The worker index changed before publishing its recorded commit.",
+            ));
+        }
+        self.run(
+            &[
+                "update-ref",
+                "-m",
+                &message,
+                &format!("refs/heads/{branch}"),
+                commit,
+                revision,
+            ],
+            "publish recorded worker commit",
+        )
+        .await?;
+        self.require_worker_head(branch, commit).await?;
+        Ok(commit.into())
     }
 
     pub(crate) async fn require_worker_head(&self, branch: &str, revision: &str) -> Result<()> {
@@ -290,7 +333,7 @@ impl Git {
                 let path = std::str::from_utf8(path)
                     .map(str::to_owned)
                     .map_err(|_| unsupported("Integration requires UTF-8 changed paths."))?;
-                if crate::project::contains_state(Path::new(&path)) {
+                if crate::project_fs::contains_state(Path::new(&path)) {
                     return Err(Error::new(
                         ErrorCode::ScopeViolation,
                         "Integration changes include a managed project state path.",

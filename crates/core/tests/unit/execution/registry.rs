@@ -129,7 +129,7 @@ fn phase_nine_registry_upgrade_preserves_event_cursors_and_old_session_identity(
     .unwrap();
     db.execute("INSERT INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES(?1,'manifest','old-plan','codex')",[session.to_string()]).unwrap();
     db.execute("INSERT INTO project_events(sequence,event_type,recorded_at_ms,project_id,session,payload) VALUES(42,'session.started',1000,?1,?2,'{}')",params![project.to_string(),session.to_string()]).unwrap();
-    db.execute_batch("DROP TABLE goal_sessions; DROP TABLE goals; ALTER TABLE integration_candidates DROP COLUMN provenance; ALTER TABLE orchestration_sessions DROP COLUMN provider_config_digest; ALTER TABLE project_events DROP COLUMN goal_id; PRAGMA user_version=7;").unwrap();
+    db.execute_batch("DROP TABLE orchestration_attempts; DROP TABLE repair_requests; ALTER TABLE run_contexts DROP COLUMN provider_attempt; DROP TABLE goal_sessions; DROP TABLE goals; ALTER TABLE integration_candidates DROP COLUMN provenance; ALTER TABLE orchestration_sessions DROP COLUMN provider_config_digest; ALTER TABLE project_events DROP COLUMN goal_id; PRAGMA user_version=7;").unwrap();
     drop(registry);
     let mut upgraded = Registry::open(Some(&directory), false).unwrap();
     let events = upgraded.events_after(session, 0, 100).unwrap();
@@ -171,6 +171,15 @@ fn phase_nine_registry_upgrade_preserves_event_cursors_and_old_session_identity(
     let bound = upgraded.goals().sessions(goal.id).unwrap();
     assert_eq!(bound[0].plan_digest, "old-plan");
     assert!(bound[0].provider_config_digest.is_none());
+    // Upgrade a Phase 10 registry with a pre-existing Goal binding and replayed cursor.
+    upgraded.connection().execute_batch("DROP TABLE orchestration_attempts; DROP TABLE repair_requests; ALTER TABLE run_contexts DROP COLUMN provider_attempt; PRAGMA user_version=8;").unwrap();
+    drop(upgraded);
+    let mut restored = Registry::open(Some(&directory), false).unwrap();
+    assert_eq!(
+        serde_json::to_value(restored.events_after(session, 42, 100).unwrap()).unwrap(),
+        serde_json::to_value(replay).unwrap()
+    );
+    assert_eq!(restored.goals().sessions(goal.id).unwrap(), bound);
 }
 
 #[test]
@@ -197,7 +206,7 @@ fn journal_upgrade_preserves_phase_eight_cursor_and_backfills_terminal_session()
     db.execute("INSERT INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES(?1,'manifest','digest','codex')",[session.to_string()]).unwrap();
     db.execute("INSERT INTO orchestration_tasks(session,id,worker,priority,state) VALUES(?1,'task','worker-01',50,'passed')",[session.to_string()]).unwrap();
     db.execute("INSERT INTO orchestration_events(session,task,old_state,new_state) VALUES(?1,'task','testing','passed')",[session.to_string()]).unwrap();
-    db.execute_batch("DROP TABLE goal_sessions; DROP TABLE goals; ALTER TABLE integration_candidates DROP COLUMN provenance; ALTER TABLE orchestration_sessions DROP COLUMN provider_config_digest; DROP TABLE project_events; CREATE TABLE project_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,schema_version INTEGER NOT NULL DEFAULT 1,event_type TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,run TEXT NOT NULL REFERENCES runs(id),payload TEXT NOT NULL) STRICT; PRAGMA user_version=6;").unwrap();
+    db.execute_batch("DROP TABLE orchestration_attempts; DROP TABLE repair_requests; ALTER TABLE run_contexts DROP COLUMN provider_attempt; DROP TABLE goal_sessions; DROP TABLE goals; ALTER TABLE integration_candidates DROP COLUMN provenance; ALTER TABLE orchestration_sessions DROP COLUMN provider_config_digest; DROP TABLE project_events; CREATE TABLE project_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,schema_version INTEGER NOT NULL DEFAULT 1,event_type TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,run TEXT NOT NULL REFERENCES runs(id),payload TEXT NOT NULL) STRICT; PRAGMA user_version=6;").unwrap();
     db.execute("INSERT INTO project_events(sequence,event_type,recorded_at_ms,run,payload) VALUES(7,'evidence.availability',1000,?1,'{\"status\":\"available\"}')",[run.to_string()]).unwrap();
     drop(registry);
     let mut registry = Registry::open(Some(&directory), false).unwrap();
@@ -385,9 +394,10 @@ async fn contention_preserves_reservations_and_applies_each_pressure_limit() {
         let crashed_id = Uuid::parse_str(&crashed.run).unwrap();
         let lease = registry.lease(healthy_id).unwrap();
         let pending = registry.plan(crashed, "build", "container").unwrap();
-        let view = super::super::recovery::reconcile_runs(&mut registry, None, true, true, false)
-            .await
-            .unwrap();
+        let view =
+            crate::execution::recovery::reconcile_runs(&mut registry, None, true, true, false)
+                .await
+                .unwrap();
         assert!(
             view.iter()
                 .any(|run| run.id == healthy_id && run.state == "active")
@@ -399,7 +409,7 @@ async fn contention_preserves_reservations_and_applies_each_pressure_limit() {
         registry
             .cleanup(crashed, &pending, "fixture_confirmed_removal", true)
             .unwrap();
-        super::super::recovery::reconcile_runs(&mut registry, None, true, true, false)
+        crate::execution::recovery::reconcile_runs(&mut registry, None, true, true, false)
             .await
             .unwrap();
         assert_eq!(registry.status().unwrap().reserved.workloads, 0);

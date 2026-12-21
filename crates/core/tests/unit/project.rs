@@ -29,6 +29,13 @@ fn temporary_recovery_preserves_active_and_unverified_directories() {
     assert!(path.is_dir());
     let TemporaryDirectory { directory, _lease } = active;
     let abandoned = directory.keep();
+    use std::os::fd::AsRawFd;
+    // Simulate a relinquished lease even if another concurrently spawned test
+    // briefly inherited the file descriptor before exec.
+    assert_eq!(
+        unsafe { libc::flock(_lease.as_ref().unwrap().as_raw_fd(), libc::LOCK_UN) },
+        0
+    );
     drop(_lease);
     assert_eq!(abandoned, path);
     assert!(

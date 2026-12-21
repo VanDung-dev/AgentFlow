@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn child_lease_blocks_recovery_until_child_exits() {
-    use crate::execution::registry::exclusive_lock;
+    use crate::runtime::database::exclusive_lock;
 
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("session.lock");

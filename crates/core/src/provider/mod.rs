@@ -10,24 +10,7 @@ use crate::{config::Config, error::Result};
 
 pub use codex::Codex;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Selection {
-    #[default]
-    Codex,
-    Anthropic,
-    Ollama,
-}
-
-impl Selection {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Anthropic => "anthropic",
-            Self::Ollama => "ollama",
-        }
-    }
-}
+pub use crate::config::provider::Selection;
 
 pub async fn inspect(config: &Config, verify: bool) -> Result<Capabilities> {
     if config.providers.selected == Selection::Codex {
@@ -105,6 +88,7 @@ pub struct Job<'a> {
     pub view: &'a Path,
     pub packet: &'a [u8],
     pub policy: &'a Config,
+    pub(crate) timeout: std::time::Duration,
     pub(crate) lease: &'a File,
 }
 

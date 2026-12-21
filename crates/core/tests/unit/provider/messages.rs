@@ -121,6 +121,7 @@ async fn transport_rejects_non_success_status_and_honors_cancellation() {
                 view: temp.path(),
                 packet: b"{}",
                 policy: &config,
+                timeout: Duration::from_secs(config.agents.timeout_seconds),
                 lease: &lease,
             },
             cancel,

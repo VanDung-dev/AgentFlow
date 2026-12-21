@@ -11,9 +11,12 @@ use uuid::Uuid;
 use crate::{
     config::{Config, DirtyPolicy},
     error::{Error, ErrorCode, Result},
-    execution::{registry::exclusive_lock, snapshot::read_session},
     git::{Git, Provenance},
+    project_fs::{Project, exclusive_lock, reject_legacy_override},
 };
+
+mod manifest;
+pub(crate) use manifest::{Source, inspect, read_session};
 
 pub const MAX_WORKTREES_PER_REQUEST: u16 = 32;
 
@@ -21,7 +24,7 @@ pub const MAX_WORKTREES_PER_REQUEST: u16 = 32;
 pub struct Session {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<crate::project::Project>,
+    pub project: Option<Project>,
     pub session_id: Uuid,
     pub repository: PathBuf,
     pub git_common_dir: PathBuf,
@@ -65,14 +68,13 @@ pub(crate) async fn reconcile(
     manifest: &Path,
     apply: bool,
 ) -> Result<Vec<WorkspaceRecovery>> {
-    let session = read_session(manifest)?;
-    crate::project::validate_session(config, &session)?;
+    let session = read_session(manifest, Some(config))?;
     let directory = session
         .manifest
         .parent()
         .expect("validated session directory");
     let _lease = exclusive_lock(&directory.join("worktree.lock"))?;
-    let mut session = read_session(&session.manifest)?;
+    let mut session = read_session(&session.manifest, Some(config))?;
     let git = Git::new(&session.repository, config.git_timeout())?;
     if git.root().await? != session.repository || git.common_dir().await? != session.git_common_dir
     {
@@ -291,7 +293,7 @@ pub(crate) async fn create_integration(
     config: &Config,
     provenance: Option<Provenance>,
 ) -> Result<Session> {
-    crate::project::validate_session(config, source)?;
+    validate_session(config, source)?;
     let manifest = integration_manifest(source, candidate)?;
     let directory = manifest
         .parent()
@@ -475,3 +477,28 @@ pub(crate) fn persist(directory: &Path, session: &Session) -> Result<()> {
 #[cfg(test)]
 #[path = "../tests/unit/worktree.rs"]
 mod tests;
+
+fn validate_session(config: &Config, session: &Session) -> Result<()> {
+    if let Some(project) = &config.project {
+        if session.project.as_ref() != Some(project)
+            || session.repository != project.repository
+            || session.git_common_dir != project.git_common_dir
+            || session.manifest.parent().and_then(Path::parent)
+                != Some(project.worktree_root().as_path())
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidWorkspace,
+                "Session belongs to a different project context. Invoke AgentFlow from the original project directory.",
+            ));
+        }
+    } else {
+        if session.project.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidWorkspace,
+                "A project-local session requires its original project context.",
+            ));
+        }
+        reject_legacy_override(&session.manifest)?;
+    }
+    Ok(())
+}

@@ -87,7 +87,7 @@ impl Codex {
             program,
             version: value.to_owned(),
         };
-        let fixture = crate::project::temporary_directory(config.project.as_ref())
+        let fixture = crate::project_fs::temporary_directory(config.project.as_ref())
             .map_err(|_| unavailable("Could not create a private Codex probe directory."))?;
         let home = PrivateHome::new(fixture.path(), None)?;
         for (args, flags) in [
@@ -153,7 +153,7 @@ impl Codex {
 
     pub async fn verify(&self, config: &Config) -> Result<()> {
         let fixture =
-            crate::project::temporary_directory(config.project.as_ref()).map_err(|_| {
+            crate::project_fs::temporary_directory(config.project.as_ref()).map_err(|_| {
                 unavailable("Could not create a private Codex sandbox probe directory.")
             })?;
         let view = fixture
@@ -292,7 +292,7 @@ impl Codex {
         let outcome = tokio::select! {
             biased;
             () = cancelled(cancel) => Err(cancelled_error()),
-            result = timeout(Duration::from_secs(job.policy.agents.timeout_seconds), async {
+            result = timeout(job.timeout, async {
                 reader.read_to_end(&mut bytes).await.map_err(|_| provider_failed("Codex event stream failed."))?;
                 if bytes.len() > 4 * 1024 * 1024 { return Err(provider_failed("Codex exceeded the private event limit.")); }
                 let status = child.wait().await.map_err(|_| provider_failed("Could not collect Codex exit status."))?;

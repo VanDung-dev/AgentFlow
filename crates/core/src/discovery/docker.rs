@@ -132,7 +132,7 @@ impl DockerCli {
 pub async fn discover(
     enabled: bool,
     deadline: Duration,
-    project: Option<&crate::project::Project>,
+    project: Option<&crate::project_fs::Project>,
 ) -> Docker {
     if !enabled {
         return Docker::unavailable(false, "Docker probes are disabled by policy.");
@@ -229,14 +229,14 @@ async fn buildkit(
     cli: &DockerCli,
     endpoint: &str,
     has_plugin: bool,
-    project: Option<&crate::project::Project>,
+    project: Option<&crate::project_fs::Project>,
 ) -> Observation<String> {
     if !has_plugin {
         return Observation::unavailable(
             "Local Engine BuildKit inspection requires Docker Buildx.",
         );
     }
-    let Ok(state) = crate::project::temporary_directory(project) else {
+    let Ok(state) = crate::project_fs::temporary_directory(project) else {
         return Observation::unavailable("Could not isolate Buildx discovery state.");
     };
     let output = cli

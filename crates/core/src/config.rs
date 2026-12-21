@@ -1,3 +1,7 @@
+pub mod evidence;
+pub mod provider;
+pub mod quality;
+
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -14,8 +18,8 @@ const MAX_POLICY_BYTES: u64 = 64 * 1024;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     #[serde(skip)]
-    pub project: Option<crate::project::Project>,
-    pub evidence: crate::evidence::Policy,
+    pub project: Option<crate::project_fs::Project>,
+    pub evidence: evidence::Policy,
     pub discovery: DiscoveryPolicy,
     pub docker: DockerPolicy,
     pub git: GitPolicy,
@@ -24,7 +28,7 @@ pub struct Config {
     pub storage: StoragePolicy,
     pub agents: AgentPolicy,
     pub providers: ProviderPolicy,
-    pub quality: Option<crate::quality::Policy>,
+    pub quality: Option<quality::Policy>,
     pub recovery: RecoveryPolicy,
 }
 
@@ -51,6 +55,9 @@ impl Default for RecoveryPolicy {
 pub struct AgentPolicy {
     pub max_workers: u32,
     pub max_attempts: u32,
+    pub max_validation_attempts: Option<u32>,
+    pub repair_enabled: bool,
+    pub max_repair_attempts: u32,
     pub timeout_seconds: u64,
     pub process_cpu_seconds: u64,
 }
@@ -60,16 +67,25 @@ impl Default for AgentPolicy {
         Self {
             max_workers: 2,
             max_attempts: 2,
+            max_validation_attempts: None,
+            repair_enabled: false,
+            max_repair_attempts: 1,
             timeout_seconds: 900,
             process_cpu_seconds: 60,
         }
     }
 }
 
+impl AgentPolicy {
+    pub(crate) fn validation_limit(&self) -> u32 {
+        self.max_validation_attempts.unwrap_or(self.max_attempts)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderPolicy {
-    pub selected: crate::provider::Selection,
+    pub selected: provider::Selection,
     pub codex_auth_file: Option<PathBuf>,
     pub anthropic_key_file: Option<PathBuf>,
     pub anthropic_model: Option<String>,
@@ -262,6 +278,21 @@ pub enum DirtyPolicy {
 }
 
 impl Config {
+    pub fn bind_project(&mut self, project: &crate::project_fs::Project) {
+        self.execution.state_dir = Some(project.state_root.clone());
+        self.git.workspace_root = Some(project.worktree_root());
+        self.project = Some(project.clone());
+    }
+}
+
+impl crate::project_fs::Project {
+    /// Bind the effective configuration to this project context.
+    pub fn configure(&self, config: &mut Config) {
+        config.bind_project(self);
+    }
+}
+
+impl Config {
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let Some(path) = path else {
             return Ok(Self::default());
@@ -326,6 +357,8 @@ impl Config {
         }
         if !(1..=16).contains(&config.agents.max_workers)
             || !(1..=5).contains(&config.agents.max_attempts)
+            || !(1..=16).contains(&config.agents.validation_limit())
+            || config.agents.max_repair_attempts > 5
             || !(1..=7200).contains(&config.agents.timeout_seconds)
             || !(1..=600).contains(&config.agents.process_cpu_seconds)
             || config

@@ -1,17 +1,17 @@
 pub mod config;
 pub mod discovery;
-pub mod error;
-pub mod evidence;
-pub mod execution;
 pub mod git;
-pub mod migration;
-pub mod observation;
-pub mod orchestration;
-pub mod project;
 pub mod provider;
-pub mod quality;
-pub mod recovery;
 pub mod resources;
 pub mod worktree;
 
-mod process;
+mod foundation;
+pub(crate) mod process;
+pub(crate) mod project_fs;
+pub use foundation::{error, observation};
+
+mod runtime;
+pub use runtime::{evidence, execution, orchestration, project, quality};
+
+mod maintenance;
+pub use maintenance::{migration, recovery};

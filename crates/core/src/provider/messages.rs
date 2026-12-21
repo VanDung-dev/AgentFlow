@@ -139,12 +139,7 @@ impl Adapter {
         let prompt = proposal_context(job.view, job.packet)?;
         let (endpoint, request) = self.proposal_request(&prompt);
         let response = self
-            .request(
-                &endpoint,
-                Some(request),
-                Duration::from_secs(job.policy.agents.timeout_seconds),
-                Some(job.lease),
-            )
+            .request(&endpoint, Some(request), job.timeout, Some(job.lease))
             .await?;
         self.proposal_result(response)
     }

@@ -32,7 +32,7 @@ impl Fixture {
             .unwrap();
         serde_json::to_writer(&mut binding, &project).unwrap();
         let mut config = Config::default();
-        project.configure(&mut config);
+        config.bind_project(&project);
         let mut registry = Registry::open(Some(&state), true).unwrap();
         let session = Uuid::new_v4();
         let run = Uuid::new_v4();
@@ -118,6 +118,57 @@ fn interrupted_publication_preserves_orphan_and_records_unavailable_manifest() {
     assert_eq!(report.orphaned_files.len(), 1);
     assert!(path.is_file());
     assert!(reconcile(&mut fixture.registry, true).unwrap().is_empty());
+}
+
+#[test]
+fn build_repair_excerpt_uses_verified_executed_phase_and_redacts_diagnostics() {
+    let mut fixture = Fixture::new();
+    fixture
+        .store
+        .log(&mut fixture.registry, "build", &Fixture::capture())
+        .unwrap();
+    fixture
+        .store
+        .unavailable(
+            &mut fixture.registry,
+            "test_log".into(),
+            "text/plain",
+            true,
+            "Build failed before tests ran.",
+        )
+        .unwrap();
+    let manifest=serde_json::to_vec(&json!({"session_id":fixture.store.session,"run":{"run_id":fixture.run,"source_commit":"revision"},"files":fixture.store.files()})).unwrap();
+    fixture
+        .store
+        .publish(
+            &mut fixture.registry,
+            Publication {
+                kind: "manifest".into(),
+                name: "manifest.json".into(),
+                format: "application/json",
+                bytes: manifest,
+                required: true,
+                truncated: false,
+                detail: None,
+            },
+        )
+        .unwrap();
+    let report = inspect(&mut fixture.registry, &fixture.config, fixture.run).unwrap();
+    let diagnostic = report.repair_excerpt(&fixture.config, "build").unwrap();
+    assert!(diagnostic.contains("stdout"));
+    assert!(!diagnostic.contains("private"));
+    assert!(report.repair_excerpt(&fixture.config, "test").is_err());
+    fs::write(
+        fixture
+            .store
+            .root
+            .join(&fixture.store.directory)
+            .join("build.log"),
+        "tampered",
+    )
+    .unwrap();
+    let report = inspect(&mut fixture.registry, &fixture.config, fixture.run).unwrap();
+    assert!(report.repair_excerpt(&fixture.config, "build").is_err());
 }
 
 #[test]

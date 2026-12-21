@@ -31,7 +31,7 @@ async fn integration_uses_the_same_bound_nested_worktree_root() {
     let project = crate::project::resolve(&checkout, None, &config, true)
         .await
         .unwrap();
-    project.configure(&mut config);
+    config.bind_project(&project);
     let source = create(&checkout, &config, None, 1).await.unwrap();
     let candidate = Uuid::new_v4();
     let integration = create_integration(&source, candidate, &config, source.provenance.clone())
