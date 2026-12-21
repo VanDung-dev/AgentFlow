@@ -41,6 +41,7 @@ fn source() -> Source {
             repository: "/fixture".into(),
             git_common_dir: "/fixture/.git".into(),
             base_commit: "fixture-base".into(),
+            provenance: None,
             dirty_policy: Default::default(),
             parent_had_changes: false,
             external_checkout_filters_enabled: false,
@@ -114,6 +115,65 @@ fn pressure_journal_coalesces_samples_and_records_recovery_ramp() {
 }
 
 #[test]
+fn phase_nine_registry_upgrade_preserves_event_cursors_and_old_session_identity() {
+    let fixture = tempfile::tempdir().unwrap();
+    let directory = fixture.path().join("state");
+    let mut registry = Registry::open(Some(&directory), true).unwrap();
+    let project = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let db = registry.connection();
+    db.execute(
+        "INSERT INTO projects VALUES(?1,'/fixture/.git')",
+        [project.to_string()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES(?1,'manifest','old-plan','codex')",[session.to_string()]).unwrap();
+    db.execute("INSERT INTO project_events(sequence,event_type,recorded_at_ms,project_id,session,payload) VALUES(42,'session.started',1000,?1,?2,'{}')",params![project.to_string(),session.to_string()]).unwrap();
+    db.execute_batch("DROP TABLE goal_sessions; DROP TABLE goals; ALTER TABLE integration_candidates DROP COLUMN provenance; ALTER TABLE orchestration_sessions DROP COLUMN provider_config_digest; ALTER TABLE project_events DROP COLUMN goal_id; PRAGMA user_version=7;").unwrap();
+    drop(registry);
+    let mut upgraded = Registry::open(Some(&directory), false).unwrap();
+    let events = upgraded.events_after(session, 0, 100).unwrap();
+    assert_eq!(events[0].sequence, 42);
+    assert!(events[0].goal_id.is_none());
+    let goal = upgraded
+        .goals()
+        .create(
+            project,
+            crate::orchestration::goals::Definition {
+                external_id: Some("external"),
+                objective: "fixture",
+                acceptance: &["pass".into()],
+                deadline_unix_seconds: None,
+            },
+        )
+        .unwrap();
+    let db = upgraded.connection();
+    let tx = db.transaction().unwrap();
+    crate::orchestration::goal_store::bind(
+        &tx,
+        project,
+        session,
+        crate::orchestration::goals::BindingRequest {
+            goal: &goal.id.to_string(),
+            supersedes: None,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let replay = upgraded.events_after(session, 42, 100).unwrap();
+    assert_eq!(replay[0].event_type, "goal.created");
+    assert_eq!(replay[1].event_type, "goal.session_bound");
+    assert!(
+        replay
+            .iter()
+            .all(|event| event.goal_id.as_deref() == Some(goal.id.to_string().as_str()))
+    );
+    let bound = upgraded.goals().sessions(goal.id).unwrap();
+    assert_eq!(bound[0].plan_digest, "old-plan");
+    assert!(bound[0].provider_config_digest.is_none());
+}
+
+#[test]
 fn journal_upgrade_preserves_phase_eight_cursor_and_backfills_terminal_session() {
     let fixture = tempfile::tempdir().unwrap();
     let directory = fixture.path().join("state");
@@ -137,7 +197,7 @@ fn journal_upgrade_preserves_phase_eight_cursor_and_backfills_terminal_session()
     db.execute("INSERT INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES(?1,'manifest','digest','codex')",[session.to_string()]).unwrap();
     db.execute("INSERT INTO orchestration_tasks(session,id,worker,priority,state) VALUES(?1,'task','worker-01',50,'passed')",[session.to_string()]).unwrap();
     db.execute("INSERT INTO orchestration_events(session,task,old_state,new_state) VALUES(?1,'task','testing','passed')",[session.to_string()]).unwrap();
-    db.execute_batch("DROP TABLE project_events; CREATE TABLE project_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,schema_version INTEGER NOT NULL DEFAULT 1,event_type TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,run TEXT NOT NULL REFERENCES runs(id),payload TEXT NOT NULL) STRICT; PRAGMA user_version=6;").unwrap();
+    db.execute_batch("DROP TABLE goal_sessions; DROP TABLE goals; ALTER TABLE integration_candidates DROP COLUMN provenance; ALTER TABLE orchestration_sessions DROP COLUMN provider_config_digest; DROP TABLE project_events; CREATE TABLE project_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,schema_version INTEGER NOT NULL DEFAULT 1,event_type TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,run TEXT NOT NULL REFERENCES runs(id),payload TEXT NOT NULL) STRICT; PRAGMA user_version=6;").unwrap();
     db.execute("INSERT INTO project_events(sequence,event_type,recorded_at_ms,run,payload) VALUES(7,'evidence.availability',1000,?1,'{\"status\":\"available\"}')",[run.to_string()]).unwrap();
     drop(registry);
     let mut registry = Registry::open(Some(&directory), false).unwrap();

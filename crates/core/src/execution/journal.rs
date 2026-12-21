@@ -26,6 +26,9 @@ pub(crate) enum Kind {
     EvidencePinned,
     EvidenceRetentionIntent,
     EvidenceRetention,
+    GoalCreated,
+    GoalSessionBound,
+    GoalCompleted,
 }
 
 impl Kind {
@@ -47,6 +50,9 @@ impl Kind {
             Self::EvidencePinned => "evidence.pinned",
             Self::EvidenceRetentionIntent => "evidence.retention_intent",
             Self::EvidenceRetention => "evidence.retention",
+            Self::GoalCreated => "goal.created",
+            Self::GoalSessionBound => "goal.session_bound",
+            Self::GoalCompleted => "goal.completed",
         }
     }
 }
@@ -91,7 +97,15 @@ pub(crate) fn emit(
     let timestamp = i64::try_from(now_ms())
         .map_err(|_| error("Event timestamp exceeded the supported range."))?;
     let project:Option<String>=db.query_row("SELECT coalesce((SELECT project FROM runs WHERE id=?1),(SELECT project FROM sessions WHERE id=?2),(SELECT CASE WHEN count(*)=1 THEN min(id) END FROM projects))",params![subject.run,subject.session],|row|row.get(0)).map_err(sql)?;
-    db.execute("INSERT INTO project_events(event_type,recorded_at_ms,severity,project_id,session,task,attempt,run,revision,reason,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![kind.name(),timestamp,severity.name(),project,subject.session,subject.task,subject.attempt,subject.run,subject.revision,reason,payload.to_string()]).map_err(sql)?;
+    let goal: Option<String> = if matches!(kind, Kind::GoalCreated | Kind::GoalCompleted) {
+        payload
+            .get("goal_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        db.query_row("SELECT goal FROM goal_sessions WHERE session=?1 OR session=(SELECT session FROM integration_candidates WHERE id=?1)",[subject.session],|row|row.get(0)).optional().map_err(sql)?
+    };
+    db.execute("INSERT INTO project_events(event_type,recorded_at_ms,severity,project_id,session,task,attempt,run,revision,reason,payload,goal_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![kind.name(),timestamp,severity.name(),project,subject.session,subject.task,subject.attempt,subject.run,subject.revision,reason,payload.to_string(),goal]).map_err(sql)?;
     Ok(())
 }
 
@@ -134,6 +148,7 @@ pub struct Event {
     pub recorded_at_ms: u64,
     pub severity: Severity,
     pub project_id: Option<String>,
+    pub goal_id: Option<String>,
     pub session_id: Option<String>,
     pub task_id: Option<String>,
     pub attempt: Option<u32>,
@@ -163,7 +178,7 @@ pub(crate) fn read(db: &Connection, session: Uuid, after: u64, limit: u32) -> Re
             "Event cursor exceeds the supported range.",
         )
     })?;
-    let mut stmt=db.prepare("SELECT sequence,schema_version,event_type,recorded_at_ms,severity,session,task,attempt,run,revision,reason,payload,project_id FROM project_events WHERE sequence>?1 AND (session=?2 OR session IS NULL OR session IN (SELECT id FROM integration_candidates WHERE session=?2)) ORDER BY sequence LIMIT ?3").map_err(sql)?;
+    let mut stmt=db.prepare("SELECT sequence,schema_version,event_type,recorded_at_ms,severity,session,task,attempt,run,revision,reason,payload,project_id,goal_id FROM project_events WHERE sequence>?1 AND (session=?2 OR (session IS NULL AND (goal_id IS NULL OR goal_id=(SELECT goal FROM goal_sessions WHERE session=?2))) OR session IN (SELECT id FROM integration_candidates WHERE session=?2)) ORDER BY sequence LIMIT ?3").map_err(sql)?;
     let rows = stmt
         .query_map(params![cursor, session.to_string(), limit], |row| {
             let decode = |index, raw: String| {
@@ -205,6 +220,7 @@ pub(crate) fn read(db: &Connection, session: Uuid, after: u64, limit: u32) -> Re
                     .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, timestamp))?,
                 severity,
                 project_id: row.get(12)?,
+                goal_id: row.get(13)?,
                 session_id: row.get(5)?,
                 task_id: row.get(6)?,
                 attempt: row.get(7)?,

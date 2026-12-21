@@ -34,7 +34,7 @@ async fn integration_uses_the_same_bound_nested_worktree_root() {
     project.configure(&mut config);
     let source = create(&checkout, &config, None, 1).await.unwrap();
     let candidate = Uuid::new_v4();
-    let integration = create_integration(&source, candidate, &config)
+    let integration = create_integration(&source, candidate, &config, source.provenance.clone())
         .await
         .unwrap();
     assert_eq!(integration.project.as_ref(), Some(&project));

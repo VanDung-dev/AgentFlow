@@ -104,6 +104,7 @@ pub struct TaskStatus {
 pub struct SessionStatus {
     pub schema_version: u32,
     pub session_id: Uuid,
+    pub goal_id: Option<String>,
     pub tasks: Vec<TaskStatus>,
 }
 
@@ -164,6 +165,8 @@ impl Store {
         plan: &Plan,
         digest: &str,
         provider: &str,
+        provider_config_digest: Option<&str>,
+        goal: Option<(Uuid, super::goal_store::BindingRequest<'_>)>,
     ) -> Result<()> {
         let manifest = manifest
             .to_str()
@@ -173,11 +176,11 @@ impl Store {
             .db()
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        let created=tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES (?1,?2,?3,?4)",
-            params![session, manifest, digest, provider]).map_err(sql)?;
+        let created=tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider,provider_config_digest) VALUES (?1,?2,?3,?4,?5)",
+            params![session, manifest, digest, provider, provider_config_digest]).map_err(sql)?;
         let known: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1 AND manifest=?2 AND plan_digest=?3 AND provider=?4)",
-            params![session, manifest, digest, provider], |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1 AND manifest=?2 AND plan_digest=?3 AND provider=?4 AND (provider_config_digest IS NULL OR provider_config_digest=?5))",
+            params![session, manifest, digest, provider, provider_config_digest], |row| row.get(0),
         ).map_err(sql)?;
         if !known {
             return Err(Error::new(
@@ -185,11 +188,22 @@ impl Store {
                 "A different plan or provider is already registered for this worktree session.",
             ));
         }
+        if let Some(config_digest) = provider_config_digest {
+            tx.execute("UPDATE orchestration_sessions SET provider_config_digest=?2 WHERE id=?1 AND provider_config_digest IS NULL",params![session,config_digest]).map_err(sql)?;
+        }
         for task in &plan.tasks {
             tx.execute(
                 "INSERT OR IGNORE INTO orchestration_tasks(session,id,worker,state,priority) VALUES (?1,?2,?3,'created',?4)",
                 params![session, task.id, task.worker, task.priority],
             ).map_err(sql)?;
+        }
+        if let Some((project, request)) = goal {
+            super::goal_store::bind(
+                &tx,
+                project,
+                Uuid::parse_str(&session).expect("session UUID"),
+                request,
+            )?;
         }
         if created != 0 {
             journal::emit(
@@ -219,17 +233,17 @@ impl Store {
 
     pub fn report(&mut self) -> Result<SessionStatus> {
         let session = self.session;
-        let exists: bool = self
+        let goal_id: Option<Option<String>> = self
             .db()
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1)",
+                "SELECT g.goal FROM orchestration_sessions s LEFT JOIN goal_sessions g ON g.session=s.id WHERE s.id=?1",
                 [session.to_string()],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(sql)?;
-        if !exists {
-            return Err(registry("The orchestration session is not registered."));
-        }
+        let goal_id =
+            goal_id.ok_or_else(|| registry("The orchestration session is not registered."))?;
         let mut statement = self.db().prepare(&format!("SELECT {TASK_COLUMNS} FROM orchestration_tasks WHERE session=?1 ORDER BY priority DESC,id")).map_err(sql)?;
         let tasks = statement
             .query_map([session.to_string()], task_row)
@@ -239,6 +253,7 @@ impl Store {
         Ok(SessionStatus {
             schema_version: 1,
             session_id: session,
+            goal_id,
             tasks,
         })
     }

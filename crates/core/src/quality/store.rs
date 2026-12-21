@@ -173,18 +173,19 @@ impl Store {
         manifest: &Path,
         base: &str,
         members: &[Member],
+        provenance: Option<&crate::git::Provenance>,
     ) -> Result<Candidate> {
         let session = self.session.to_string();
         self.db()
             .execute(
-                "INSERT INTO integration_candidates(id,session,manifest,members,revision,state)
-             VALUES (?1,?2,?3,?4,?5,'provisioning')",
+                "INSERT INTO integration_candidates(id,session,manifest,members,revision,state,provenance)
+             VALUES (?1,?2,?3,?4,?5,'provisioning',?6)",
                 params![
                     id.to_string(),
                     session,
                     text_path(manifest)?,
                     encode(members)?,
-                    base
+                    base, provenance.map(encode).transpose()?
                 ],
             )
             .map_err(sql)?;
@@ -194,10 +195,10 @@ impl Store {
     pub fn candidate(&mut self, id: Uuid) -> Result<Candidate> {
         let session = self.session;
         let row = self.db().query_row(
-            "SELECT manifest,members,next_member,revision,state FROM integration_candidates WHERE id=?1 AND session=?2",
+            "SELECT manifest,members,next_member,revision,state,provenance FROM integration_candidates WHERE id=?1 AND session=?2",
             params![id.to_string(), session.to_string()],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, u32>(2)?,
-                row.get::<_, String>(3)?, row.get::<_, String>(4)?)),
+                row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?)),
         ).optional().map_err(sql)?.ok_or_else(|| registry("Integration candidate was not found in this session."))?;
         let manifest = std::path::PathBuf::from(row.0);
         let worktree = manifest
@@ -219,6 +220,7 @@ impl Store {
             next_member: row.2 as usize,
             revision: row.3,
             state: decode(&format!("\"{}\"", row.4))?,
+            provenance: row.5.as_deref().map(decode).transpose()?,
         })
     }
 

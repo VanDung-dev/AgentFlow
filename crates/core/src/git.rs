@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::{
@@ -43,6 +43,61 @@ pub struct Worktree {
     pub detached: bool,
     pub locked: bool,
     pub prunable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Target {
+    pub branch: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Provenance {
+    pub source_checkout: PathBuf,
+    pub source_branch: Option<String>,
+    pub pinned_base: String,
+    pub target: Option<Target>,
+}
+
+impl Provenance {
+    pub(crate) fn integration_base(&self) -> &str {
+        self.target
+            .as_ref()
+            .map_or(&self.pinned_base, |target| &target.revision)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        let revision = |value: &str| {
+            matches!(value.len(), 40 | 64)
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        self.source_checkout.is_absolute()
+            && revision(&self.pinned_base)
+            && self.source_branch.as_deref().is_none_or(valid_branch)
+            && self
+                .target
+                .as_ref()
+                .is_none_or(|target| valid_branch(&target.branch) && revision(&target.revision))
+    }
+}
+
+fn valid_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.starts_with("refs/")
+        && !branch.starts_with("agentflow/")
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch.ends_with('.')
+        && !branch.ends_with('/')
+        && !branch
+            .bytes()
+            .any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
+        && branch
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 pub(crate) struct Git {
@@ -547,6 +602,45 @@ impl Git {
             )),
             Err(error) => Err(error),
         }
+    }
+
+    pub(crate) async fn target(&self, branch: &str) -> Result<Target> {
+        if !valid_branch(branch) {
+            return Err(Error::new(
+                ErrorCode::InvalidArguments,
+                "Select a local target branch by its short name.",
+            ));
+        }
+        let reference = format!("refs/heads/{branch}^{{commit}}");
+        let result = self
+            .run(
+                &["rev-parse", "--verify", "--end-of-options", &reference],
+                "target branch resolution",
+            )
+            .await?;
+        let revision = process::single_line(&result)
+            .map_err(|_| unsupported("Git returned an invalid target revision."))?;
+        if !matches!(revision.len(), 40 | 64)
+            || !revision
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(unsupported("Git returned an invalid target revision."));
+        }
+        Ok(Target {
+            branch: branch.into(),
+            revision: revision.into(),
+        })
+    }
+
+    pub(crate) async fn verify_target(&self, selected: &Target) -> Result<()> {
+        if self.target(&selected.branch).await.ok().as_ref() != Some(selected) {
+            return Err(Error::new(
+                ErrorCode::GateBlocked,
+                "The intended target branch moved or is unavailable. Prepare a new integration candidate with an explicitly selected target and revalidate it.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn status(&self) -> Result<CheckoutStatus> {

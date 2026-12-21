@@ -87,6 +87,19 @@ pub(crate) fn read_session(manifest: &Path) -> Result<Session> {
             != Some(&format!("session-{}", session.session_id.simple()))
         || !session.repository.is_absolute()
         || !session.git_common_dir.is_absolute()
+        || session.provenance.as_ref().is_some_and(|origin| {
+            !origin.valid()
+                || origin.source_checkout != session.repository
+                || if session
+                    .worktrees
+                    .iter()
+                    .any(|worker| worker.worker_id == "integration")
+                {
+                    origin.integration_base() != session.base_commit
+                } else {
+                    origin.pinned_base != session.base_commit
+                }
+        })
         || !matches!(session.base_commit.len(), 40 | 64)
         || !session
             .base_commit

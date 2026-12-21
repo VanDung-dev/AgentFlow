@@ -1,4 +1,6 @@
 pub mod events;
+pub(crate) mod goal_store;
+pub mod goals;
 mod plan;
 mod store;
 mod workspace;
@@ -70,6 +72,25 @@ pub async fn run(
     remote_authorized: bool,
     supervised: bool,
 ) -> Result<SessionStatus> {
+    run_with_goal(
+        config,
+        plan_file,
+        manifest,
+        remote_authorized,
+        supervised,
+        None,
+    )
+    .await
+}
+
+pub async fn run_with_goal(
+    config: &Config,
+    plan_file: &Path,
+    manifest: &Path,
+    remote_authorized: bool,
+    supervised: bool,
+    goal: Option<goals::BindingRequest<'_>>,
+) -> Result<SessionStatus> {
     if !remote_authorized {
         return Err(Error::new(
             ErrorCode::InvalidArguments,
@@ -79,6 +100,15 @@ pub async fn run(
     let (plan, plan_snapshot) = Plan::load(plan_file)?;
     let session = snapshot::read_session(manifest)?;
     crate::project::validate_session(config, &session)?;
+    let goal = goal
+        .map(|request| {
+            config
+                .project
+                .as_ref()
+                .map(|project| (project.project_id, request))
+                .ok_or_else(|| plan::invalid("Goal binding requires project-local state."))
+        })
+        .transpose()?;
     if plan.tasks.iter().any(|task| {
         !session.worktrees.iter().any(|worker| {
             worker.worker_id == task.worker && worker.state == WorkspaceState::Created
@@ -119,11 +149,29 @@ pub async fn run(
         )),
     }
     .map_err(|_| plan::invalid("Could not encode the task plan."))?;
+    let provider_config = match settings.selected {
+        Selection::Codex => {
+            serde_json::to_vec(&(settings.selected.name(), &settings.codex_auth_file))
+        }
+        Selection::Anthropic => serde_json::to_vec(&(
+            settings.selected.name(),
+            &settings.anthropic_model,
+            &settings.anthropic_key_file,
+        )),
+        Selection::Ollama => serde_json::to_vec(&(
+            settings.selected.name(),
+            &settings.ollama_model,
+            settings.ollama_port.unwrap_or(11434),
+        )),
+    }
+    .map_err(|_| plan::invalid("Could not encode the provider configuration identity."))?;
     store.initialize(
         &session.manifest,
         &plan,
         &snapshot::sha256(&encoded),
         settings.selected.name(),
+        Some(&snapshot::sha256(&provider_config)),
+        goal,
     )?;
     if let Some(project) = &config.project {
         crate::evidence::save_plan(project, session.session_id, plan_snapshot.as_bytes())?;

@@ -779,6 +779,9 @@ pub(crate) fn required_verified(config: &Config, run: Uuid) -> Result<bool> {
 
 #[derive(Serialize)]
 pub struct TaskReport {
+    pub session_id: Uuid,
+    pub goal_id: Option<String>,
+    pub provenance: Option<crate::git::Provenance>,
     pub task: crate::orchestration::TaskStatus,
     pub branch: Option<String>,
     pub acceptance: Option<Vec<String>>,
@@ -795,6 +798,11 @@ pub struct SessionReport {
     pub schema_version: u32,
     pub state_root: PathBuf,
     pub session_id: Uuid,
+    pub goal_id: Option<String>,
+    pub provenance: Option<crate::git::Provenance>,
+    pub plan_digest: Option<String>,
+    pub provider: Option<String>,
+    pub provider_config_digest: Option<String>,
     pub manifest: PathBuf,
     pub plan_available: bool,
     pub tasks: Vec<TaskReport>,
@@ -809,15 +817,16 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
     let mut registry = Registry::open(config.execution.state_dir.as_deref(), false)?;
     let root = crate::execution::registry::state_path(config.execution.state_dir.as_deref())?;
     let id = session.to_string();
-    let (manifest, orchestrated, plan) = {
+    let (manifest, binding, plan) = {
         let db = registry.connection();
         let manifest=db.query_row("SELECT manifest FROM orchestration_sessions WHERE id=?1 UNION SELECT manifest FROM sessions WHERE id=?1 AND manifest IS NOT NULL UNION SELECT manifest FROM quality_sessions WHERE session=?1 LIMIT 1",[&id],|row|row.get::<_,String>(0)).optional().map_err(sql)?.map(PathBuf::from).or_else(||config.project.as_ref().map(|project|project.worktree_root().join(format!("session-{}",session.simple())).join("session.json"))).ok_or_else(||invalid("Session manifest is unavailable."))?;
-        let orchestrated = db
+        let binding = db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1)",
+                "SELECT s.plan_digest,s.provider,s.provider_config_digest,g.goal FROM orchestration_sessions s LEFT JOIN goal_sessions g ON g.session=s.id WHERE s.id=?1",
                 [&id],
-                |row| row.get::<_, bool>(0),
+                |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Option<String>>(3)?)),
             )
+            .optional()
             .map_err(sql)?;
         let plan = db
             .query_row(
@@ -833,7 +842,7 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
             )
             .optional()
             .map_err(sql)?;
-        (manifest, orchestrated, plan)
+        (manifest, binding, plan)
     };
     let ownership = crate::execution::snapshot::read_session(&manifest)?;
     project::validate_session(config, &ownership)?;
@@ -880,7 +889,8 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
         .collect::<Result<Vec<_>>>()?;
     let mut tasks = Vec::new();
     let mut patches = Vec::new();
-    if orchestrated {
+    let goal_id = binding.as_ref().and_then(|binding| binding.3.clone());
+    if binding.is_some() {
         for task in crate::orchestration::status(config, session)?.tasks {
             let branch = ownership
                 .worktrees
@@ -914,6 +924,9 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
                 .map(|run| run.run_id)
                 .collect();
             let mut task_report = TaskReport {
+                session_id: session,
+                goal_id: goal_id.clone(),
+                provenance: ownership.provenance.clone(),
                 task,
                 branch,
                 acceptance,
@@ -989,6 +1002,22 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
         root.display(),
         ownership.manifest.display()
     );
+    if let Some(goal) = &goal_id {
+        writeln!(markdown, "Goal `{goal}`\n").expect("string write");
+    }
+    if let Some(origin) = &ownership.provenance {
+        writeln!(
+            markdown,
+            "Source branch `{}` at `{}`. Target {}.\n",
+            origin.source_branch.as_deref().unwrap_or("detached HEAD"),
+            origin.pinned_base,
+            origin.target.as_ref().map_or_else(
+                || "unset".into(),
+                |target| format!("`{}` at `{}`", target.branch, target.revision)
+            )
+        )
+        .expect("string write");
+    }
     for task in &tasks {
         writeln!(markdown,"## {}\n\nState {:?}. Attempts {}. Validation attempts {}.\n\nBranch `{}`. Commit `{}`.\n\n{}\n",task.task.id,task.task.state,task.task.attempts,task.task.validation_attempts,task.branch.as_deref().unwrap_or("unavailable"),task.task.result_commit.as_deref().unwrap_or("unavailable"),task.task.detail.as_deref().unwrap_or("")).expect("string write");
         if let Some(acceptance) = &task.acceptance {
@@ -1073,6 +1102,11 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
         schema_version: 1,
         state_root: root,
         session_id: session,
+        goal_id,
+        provenance: ownership.provenance,
+        plan_digest: binding.as_ref().map(|binding| binding.0.clone()),
+        provider: binding.as_ref().map(|binding| binding.1.clone()),
+        provider_config_digest: binding.and_then(|binding| binding.2),
         manifest: ownership.manifest,
         plan_available: plan.is_some(),
         tasks,

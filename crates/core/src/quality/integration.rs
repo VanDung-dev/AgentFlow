@@ -17,6 +17,15 @@ pub async fn prepare_integration(
     manifest: &Path,
     workers: &[String],
 ) -> Result<Candidate> {
+    prepare_integration_for_target(config, manifest, workers, None).await
+}
+
+pub async fn prepare_integration_for_target(
+    config: &Config,
+    manifest: &Path,
+    workers: &[String],
+    target: Option<&str>,
+) -> Result<Candidate> {
     if !(1..=32).contains(&workers.len())
         || workers.iter().any(|worker| !policy::worker_id(worker))
         || workers.iter().collect::<BTreeSet<_>>().len() != workers.len()
@@ -37,15 +46,11 @@ pub async fn prepare_integration(
         }
         members.push(Member {
             worker: worker.clone(),
+            branch: Some(subject.source.branch),
             revision: subject.source.revision,
         });
     }
-    let id = Uuid::new_v4();
-    let location = worktree::integration_manifest(&context.source, id)?;
-    let planned =
-        context
-            .store
-            .plan_candidate(id, &location, &context.source.base_commit, &members)?;
+    let planned = context.plan_candidate(&members, target).await?;
     drive(&mut context, planned).await
 }
 
@@ -69,22 +74,19 @@ pub async fn proposal(config: &Config, manifest: &Path, id: Uuid) -> Result<Prop
             "The integration candidate lacks current passing mandatory gates or final approval.",
         ));
     }
-    let assessment = report
-        .assessment
-        .ok_or_else(|| blocked("The integration candidate has no validation assessment."))?;
-    Ok(Proposal {
-        schema_version: 1,
-        candidate: candidate.clone(),
-        base_revision: context.source.base_commit.clone(),
-        assessment,
-        policy_sha256: context.digest,
-    })
+    context.proposal_record(&subject, &report)
 }
 
 pub(super) async fn verify_members(context: &mut Context<'_>, members: &[Member]) -> Result<()> {
     for member in members {
         let subject = context.subject(&member.worker).await?;
-        if subject.source.revision != member.revision || !context.report(&subject)?.eligible {
+        if subject.source.revision != member.revision
+            || member
+                .branch
+                .as_ref()
+                .is_some_and(|branch| branch != &subject.source.branch)
+            || !context.report(&subject)?.eligible
+        {
             return Err(Error::new(
                 ErrorCode::GateBlocked,
                 format!(
@@ -105,6 +107,7 @@ async fn drive(context: &mut Context<'_>, mut candidate: Candidate) -> Result<Ca
             "The integration candidate journal or revision is invalid.",
         ));
     }
+    context.verify_candidate_target(&candidate).await?;
     verify_members(context, &candidate.members).await?;
     if candidate.state == CandidateState::Merged {
         context.subject(&candidate.id.to_string()).await?;
@@ -114,9 +117,14 @@ async fn drive(context: &mut Context<'_>, mut candidate: Candidate) -> Result<Ca
     if candidate.state == CandidateState::Provisioning {
         let directory = candidate.manifest.parent().expect("managed candidate path");
         if !directory.exists() {
-            worktree::create_integration(&context.source, candidate.id, context.config)
-                .await
-                .map_err(|error| error.with_manifest(candidate.manifest.clone()))?;
+            worktree::create_integration(
+                &context.source,
+                candidate.id,
+                context.config,
+                candidate.provenance.clone(),
+            )
+            .await
+            .map_err(|error| error.with_manifest(candidate.manifest.clone()))?;
         } else {
             worktree::reconcile(context.config, &candidate.manifest, true).await?;
         }
@@ -140,7 +148,8 @@ async fn drive(context: &mut Context<'_>, mut candidate: Candidate) -> Result<Ca
     crate::project::validate_session(context.config, &session)?;
     if session.repository != context.source.repository
         || session.git_common_dir != context.source.git_common_dir
-        || session.base_commit != context.source.base_commit
+        || session.base_commit != candidate.integration_base(&context.source.base_commit)
+        || session.provenance != candidate.provenance
         || session.session_id != candidate.id
         || !matches!(session.worktrees.as_slice(), [worker] if worker.worker_id == "integration"
             && worker.state == WorkspaceState::Created && worker.path == candidate.worktree

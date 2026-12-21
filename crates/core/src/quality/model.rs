@@ -152,6 +152,8 @@ pub struct Statement {
 pub struct Member {
     pub worker: String,
     pub revision: String,
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -186,6 +188,22 @@ pub struct Candidate {
     pub members: Vec<Member>,
     pub next_member: usize,
     pub state: CandidateState,
+    pub provenance: Option<crate::git::Provenance>,
+}
+
+impl Candidate {
+    pub(super) fn integration_base<'a>(&'a self, source_base: &'a str) -> &'a str {
+        self.provenance
+            .as_ref()
+            .map_or(source_base, |origin| origin.integration_base())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApprovalReference {
+    pub signer: String,
+    pub signature_sha256: String,
+    pub review_sha256: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,6 +213,7 @@ pub struct Proposal {
     pub base_revision: String,
     pub assessment: Uuid,
     pub policy_sha256: String,
+    pub approvals: Vec<ApprovalReference>,
 }
 
 #[derive(Clone, Debug, Serialize)]

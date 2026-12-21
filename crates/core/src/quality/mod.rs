@@ -23,7 +23,9 @@ use crate::{
 use store::{Assessment, Store};
 
 pub use attest::NAMESPACE;
-pub use integration::{prepare_integration, proposal, resume_integration};
+pub use integration::{
+    prepare_integration, prepare_integration_for_target, proposal, resume_integration,
+};
 pub use model::{
     Binding, Candidate, CandidateState, Gate, GateResult, Kind, Member, Outcome, Proposal, Report,
     Statement,
@@ -324,7 +326,114 @@ impl Subject {
 }
 
 impl<'a> Context<'a> {
+    async fn plan_candidate(
+        &mut self,
+        members: &[Member],
+        target: Option<&str>,
+    ) -> Result<Candidate> {
+        let git = Git::new(&self.source.repository, self.config.git_timeout())?;
+        let mut provenance = self.source.provenance.clone();
+        if let Some(branch) = target {
+            let selected = git.target(branch).await?;
+            let origin = provenance.get_or_insert_with(|| crate::git::Provenance {
+                source_checkout: self.source.repository.clone(),
+                source_branch: None,
+                pinned_base: self.source.base_commit.clone(),
+                target: None,
+            });
+            origin.target = Some(selected);
+        }
+        if let Some(selected) = provenance
+            .as_ref()
+            .and_then(|origin| origin.target.as_ref())
+        {
+            git.verify_target(selected).await?;
+        }
+        let base = provenance
+            .as_ref()
+            .map_or(self.source.base_commit.as_str(), |origin| {
+                origin.integration_base()
+            });
+        let id = Uuid::new_v4();
+        let location = crate::worktree::integration_manifest(&self.source, id)?;
+        self.store
+            .plan_candidate(id, &location, base, members, provenance.as_ref())
+    }
+
+    async fn verify_candidate_target(&self, candidate: &Candidate) -> Result<()> {
+        if let Some(origin) = &candidate.provenance {
+            if !origin.valid()
+                || origin.source_checkout != self.source.repository
+                || origin.pinned_base != self.source.base_commit
+                || self
+                    .source
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|source| source.source_branch != origin.source_branch)
+            {
+                return Err(blocked(
+                    "The integration candidate's recorded source provenance differs from the session.",
+                ));
+            }
+            if let Some(target) = &origin.target {
+                Git::new(&self.source.repository, self.config.git_timeout())?
+                    .verify_target(target)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn proposal_record(&mut self, subject: &Subject, report: &Report) -> Result<Proposal> {
+        let candidate = subject
+            .candidate
+            .as_ref()
+            .ok_or_else(|| blocked("A proposal requires an integration candidate."))?;
+        let assessment = self
+            .assessment(subject)?
+            .filter(|assessment| Some(assessment.id) == report.assessment)
+            .ok_or_else(|| {
+                blocked("The integration candidate has no current validation assessment.")
+            })?;
+        let (_, review) = self.review_state(subject, &assessment)?;
+        let review = review
+            .ok_or_else(|| blocked("The integration candidate lacks current review evidence."))?;
+        let approvals = self
+            .store
+            .signatures(assessment.id, Kind::Approval)?
+            .into_iter()
+            .filter(|record| {
+                record.statement.approve
+                    && record.statement.review_sha256.as_deref() == Some(&review)
+            })
+            .map(|record| model::ApprovalReference {
+                signer: record.statement.signer,
+                signature_sha256: sha256(&record.signature),
+                review_sha256: review.clone(),
+            })
+            .collect();
+        Ok(Proposal {
+            schema_version: 1,
+            candidate: candidate.clone(),
+            base_revision: candidate
+                .integration_base(&self.source.base_commit)
+                .to_owned(),
+            assessment: assessment.id,
+            policy_sha256: self.digest.clone(),
+            approvals,
+        })
+    }
+
     pub async fn open(config: &'a Config, manifest: &Path, create: bool) -> Result<Self> {
+        Self::open_with_lease(config, manifest, create, None).await
+    }
+
+    async fn open_with_lease(
+        config: &'a Config,
+        manifest: &Path,
+        create: bool,
+        held: Option<&File>,
+    ) -> Result<Self> {
         let policy = config.quality.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::InvalidConfig,
@@ -367,7 +476,12 @@ impl<'a> Context<'a> {
         }
         let registry = Registry::open(Some(&state), create)?;
         let domain = registry.host_domain().await?;
-        let project = registry.quality_lease(&source.git_common_dir)?;
+        let project = match held {
+            Some(lease) => lease
+                .try_clone()
+                .map_err(|_| blocked("Could not retain the quality verification lease."))?,
+            None => registry.quality_lease(&source.git_common_dir)?,
+        };
         let mut store = Store {
             registry,
             session: source.session_id,
@@ -408,6 +522,7 @@ impl<'a> Context<'a> {
         let id = Uuid::parse_str(name)
             .map_err(|_| blocked("Select a worker ID or integration candidate UUID."))?;
         let candidate = self.store.candidate(id)?;
+        self.verify_candidate_target(&candidate).await?;
         if candidate.state != CandidateState::Merged
             || candidate.manifest != worktree::integration_manifest(&self.source, id)?
         {
@@ -428,7 +543,8 @@ impl<'a> Context<'a> {
         }
         if source.revision != candidate.revision
             || source.session.git_common_dir != self.source.git_common_dir
-            || source.session.base_commit != self.source.base_commit
+            || source.session.base_commit != candidate.integration_base(&self.source.base_commit)
+            || source.session.provenance != candidate.provenance
             || source.workspace != candidate.worktree
         {
             return Err(blocked(
@@ -445,7 +561,10 @@ impl<'a> Context<'a> {
     pub async fn protected(&self, subject: &Subject) -> Result<Vec<String>> {
         let git = Git::new(&subject.source.workspace, self.config.git_timeout())?;
         Ok(git
-            .changed_paths(&self.source.base_commit, &subject.source.revision)
+            .changed_paths(
+                &subject.source.session.base_commit,
+                &subject.source.revision,
+            )
             .await?
             .into_iter()
             .filter(|path| self.policy.protects(path))
@@ -715,6 +834,118 @@ impl<'a> Context<'a> {
             approve_protected_changes: request.approve_protected_changes,
         })
     }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct CandidateInspection {
+    pub candidate: Candidate,
+    recorded_assessment: Option<RecordedAssessment>,
+    pub quality: Option<Report>,
+    pub proposal: Option<Proposal>,
+    pub blocker: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct RecordedAssessment {
+    id: Uuid,
+    revision: String,
+    finished: bool,
+    gates: [GateResult; 8],
+    attestations: Vec<RecordedAttestation>,
+}
+
+#[derive(serde::Serialize)]
+struct RecordedAttestation {
+    kind: Kind,
+    signer: String,
+    approved: bool,
+    signature_sha256: String,
+    review_sha256: Option<String>,
+}
+
+fn recorded_assessment(store: &mut Store, id: Uuid) -> Result<Option<RecordedAssessment>> {
+    let Some(assessment) = store.latest(&id.to_string())? else {
+        return Ok(None);
+    };
+    let mut attestations = Vec::new();
+    for kind in [Kind::Review, Kind::Approval] {
+        for record in store.signatures(assessment.id, kind)? {
+            attestations.push(RecordedAttestation {
+                kind,
+                signer: record.statement.signer,
+                approved: record.statement.approve,
+                signature_sha256: sha256(&record.signature),
+                review_sha256: record.statement.review_sha256,
+            });
+        }
+    }
+    Ok(Some(RecordedAssessment {
+        id: assessment.id,
+        revision: assessment.revision,
+        finished: assessment.finished,
+        gates: assessment.gates,
+        attestations,
+    }))
+}
+
+pub(crate) async fn inspect_candidates(
+    config: &Config,
+    manifest: &Path,
+    session: Uuid,
+    ids: &[Uuid],
+    held: Option<&File>,
+) -> Result<Vec<CandidateInspection>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut store = Store {
+        registry: Registry::open(config.execution.state_dir.as_deref(), false)?,
+        session,
+    };
+    let mut context = Context::open_with_lease(config, manifest, false, held).await;
+    let mut inspections = Vec::with_capacity(ids.len());
+    for id in ids {
+        let candidate = store.candidate(*id)?;
+        let mut inspection = CandidateInspection {
+            candidate,
+            recorded_assessment: recorded_assessment(&mut store, *id)?,
+            quality: None,
+            proposal: None,
+            blocker: None,
+        };
+        let result = match &mut context {
+            Ok(context) => inspect_proposal(context, &mut inspection).await,
+            Err(error) => Err(Error::new(error.code, error.message.clone())),
+        };
+        if let Err(error) = result {
+            inspection.blocker = Some(error.message);
+        }
+        inspections.push(inspection);
+    }
+    Ok(inspections)
+}
+
+async fn inspect_proposal(
+    context: &mut Context<'_>,
+    inspection: &mut CandidateInspection,
+) -> Result<()> {
+    let subject = context
+        .subject(&inspection.candidate.id.to_string())
+        .await?;
+    let report = context.report(&subject)?;
+    let eligible = report.eligible;
+    inspection.quality = Some(report);
+    if !eligible {
+        return Err(blocked(
+            "The candidate lacks current passing mandatory gates or final approval.",
+        ));
+    }
+    integration::verify_members(context, &inspection.candidate.members).await?;
+    inspection.proposal = Some(context.proposal_record(
+        &subject,
+        inspection.quality.as_ref().expect("recorded report"),
+    )?);
+    Ok(())
 }
 
 pub(super) fn blocked(message: &'static str) -> Error {

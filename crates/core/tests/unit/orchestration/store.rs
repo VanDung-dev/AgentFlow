@@ -18,7 +18,14 @@ fn task_events_commit_with_state_and_replay_across_registry_reopen() {
     let mut store = Store::new(registry, session);
     let plan:Plan=toml::from_str("[validation]\nbase_image='image'\nbuild_script='build.sh'\ntest_script='test.sh'\n[[tasks]]\nid='task'\nworker='worker-01'\ndescription='fixture'\nacceptance=['pass']\nscope=['file']\n").unwrap();
     store
-        .initialize(Path::new("/fixture/session.json"), &plan, "digest", "codex")
+        .initialize(
+            Path::new("/fixture/session.json"),
+            &plan,
+            "digest",
+            "codex",
+            None,
+            None,
+        )
         .unwrap();
     store.db().execute_batch("CREATE TRIGGER reject_transition BEFORE INSERT ON project_events WHEN NEW.event_type='task.transition' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
     assert!(
@@ -122,7 +129,14 @@ fn task_events_commit_with_state_and_replay_across_registry_reopen() {
         replayed
     );
     reopened
-        .initialize(Path::new("/fixture/session.json"), &plan, "digest", "codex")
+        .initialize(
+            Path::new("/fixture/session.json"),
+            &plan,
+            "digest",
+            "codex",
+            None,
+            None,
+        )
         .unwrap();
     reopened.reconcile_interrupted(true).unwrap();
     assert!(
@@ -142,7 +156,14 @@ fn interrupted_coordinator_state_and_recovery_event_share_transaction() {
     let mut store = Store::new(registry, session);
     let plan:Plan=toml::from_str("[validation]\nbase_image='image'\nbuild_script='build.sh'\ntest_script='test.sh'\n[[tasks]]\nid='task'\nworker='worker-01'\ndescription='fixture'\nacceptance=['pass']\nscope=['file']\n").unwrap();
     store
-        .initialize(Path::new("/fixture/session.json"), &plan, "digest", "codex")
+        .initialize(
+            Path::new("/fixture/session.json"),
+            &plan,
+            "digest",
+            "codex",
+            None,
+            None,
+        )
         .unwrap();
     store
         .transition("task", State::Queued, Update::default())

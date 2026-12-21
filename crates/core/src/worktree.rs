@@ -12,7 +12,7 @@ use crate::{
     config::{Config, DirtyPolicy},
     error::{Error, ErrorCode, Result},
     execution::{registry::exclusive_lock, snapshot::read_session},
-    git::Git,
+    git::{Git, Provenance},
 };
 
 pub const MAX_WORKTREES_PER_REQUEST: u16 = 32;
@@ -26,6 +26,8 @@ pub struct Session {
     pub repository: PathBuf,
     pub git_common_dir: PathBuf,
     pub base_commit: String,
+    #[serde(default)]
+    pub provenance: Option<Provenance>,
     pub dirty_policy: DirtyPolicy,
     pub parent_had_changes: bool,
     pub external_checkout_filters_enabled: bool,
@@ -155,6 +157,16 @@ pub async fn create(
     workspace_root: Option<&Path>,
     count: u16,
 ) -> Result<Session> {
+    create_with_target(directory, config, workspace_root, count, None).await
+}
+
+pub async fn create_with_target(
+    directory: &Path,
+    config: &Config,
+    workspace_root: Option<&Path>,
+    count: u16,
+    target: Option<&str>,
+) -> Result<Session> {
     if !(1..=MAX_WORKTREES_PER_REQUEST).contains(&count) {
         return Err(Error::new(
             ErrorCode::InvalidArguments,
@@ -175,6 +187,27 @@ pub async fn create(
     }
 
     let known_worktrees = git.worktrees().await?;
+    let checkout = known_worktrees
+        .iter()
+        .find(|tree| {
+            tree.path == repository && tree.head.as_ref() == Some(&base_commit) && !tree.prunable
+        })
+        .ok_or_else(|| unsafe_root("The source checkout changed during session initialization."))?;
+    let source_branch = checkout
+        .branch
+        .as_deref()
+        .and_then(|branch| branch.strip_prefix("refs/heads/"))
+        .map(str::to_owned);
+    let target = match target.or(source_branch.as_deref()) {
+        Some(branch) => Some(git.target(branch).await?),
+        None => None,
+    };
+    let provenance = Provenance {
+        source_checkout: repository.clone(),
+        source_branch,
+        pinned_base: base_commit.clone(),
+        target,
+    };
     if known_worktrees.iter().any(|tree| {
         tree.path == repository
             && tree
@@ -219,6 +252,7 @@ pub async fn create(
         repository,
         git_common_dir,
         base_commit,
+        provenance: Some(provenance),
         dirty_policy: config.git.dirty_policy,
         parent_had_changes: status.has_changes,
         external_checkout_filters_enabled: false,
@@ -255,6 +289,7 @@ pub(crate) async fn create_integration(
     source: &Session,
     candidate: Uuid,
     config: &Config,
+    provenance: Option<Provenance>,
 ) -> Result<Session> {
     crate::project::validate_session(config, source)?;
     let manifest = integration_manifest(source, candidate)?;
@@ -289,7 +324,11 @@ pub(crate) async fn create_integration(
         session_id: candidate,
         repository: source.repository.clone(),
         git_common_dir: source.git_common_dir.clone(),
-        base_commit: source.base_commit.clone(),
+        base_commit: provenance.as_ref().map_or_else(
+            || source.base_commit.clone(),
+            |origin| origin.integration_base().to_owned(),
+        ),
+        provenance,
         dirty_policy: DirtyPolicy::CommittedHead,
         parent_had_changes: git.status().await?.has_changes,
         external_checkout_filters_enabled: false,

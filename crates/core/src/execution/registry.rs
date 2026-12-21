@@ -141,7 +141,7 @@ impl Registry {
             2 => migration
                 .execute_batch(include_str!("../orchestration/schema.sql"))
                 .map_err(sql_error)?,
-            3..=7 => {}
+            3..=8 => {}
             _ => {
                 return Err(registry_error(
                     "Unsupported or uninitialized execution registry schema.",
@@ -166,6 +166,11 @@ impl Registry {
         if version < 7 {
             migration
                 .execute_batch(include_str!("journal.sql"))
+                .map_err(sql_error)?;
+        }
+        if version < 8 {
+            migration
+                .execute_batch(include_str!("goals.sql"))
                 .map_err(sql_error)?;
         }
         if let Some(project) = crate::project::read_binding(&directory)? {
@@ -205,6 +210,10 @@ impl Registry {
 
     pub(crate) fn connection(&mut self) -> &mut Connection {
         &mut self.db
+    }
+
+    pub(crate) fn goals(&mut self) -> crate::orchestration::goal_store::GoalStore<'_> {
+        crate::orchestration::goal_store::GoalStore::new(&mut self.db)
     }
 
     pub(crate) fn event_session_registered(&self, session: Uuid) -> Result<bool> {
