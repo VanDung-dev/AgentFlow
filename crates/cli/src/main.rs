@@ -418,7 +418,7 @@ async fn execute(cli: Cli) -> Result<u8> {
         let observational = matches!(cli.command, Action::Doctor | Action::Provider { .. });
         if !observational || project::read_binding(&state)?.is_some() {
             let context = project::resolve(&invocation, selected, &config, initialize).await?;
-            context.configure(&mut config);
+            config.bind_project(&context);
         } else if matches!(cli.command, Action::Doctor) {
             config.execution.state_dir = Some(state);
         }
@@ -496,7 +496,7 @@ async fn execute(cli: Cli) -> Result<u8> {
         Action::Session {
             action: SessionAction::Report { id },
         } => {
-            let report = evidence::session_report(&config, *id).await?;
+            let report = orchestration::session_report(&config, *id).await?;
             let mut out = io::stdout().lock();
             if cli.json {
                 write_json(&mut out, &report)

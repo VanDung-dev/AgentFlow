@@ -1,7 +1,10 @@
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::mpsc,
+    time::Duration,
 };
 
 use rusqlite::Connection;
@@ -237,11 +240,53 @@ fn durable_evidence_survives_cleanup_and_reports_actual_test_cases() {
     .unwrap();
     fs::write(
         worker.join("build.sh"),
-        "set -eu\nprintf 'cancel-start\\n'\nsleep 30\n",
+        "set -eu\nmkfifo /tmp/agentflow-ready 2>/dev/null || test -p /tmp/agentflow-ready\nprintf 'cancel-start\\n'\nprintf 'ready\\n' > /tmp/agentflow-ready\nsleep 30\n",
     )
     .unwrap();
     git(worker, &["add", "build.sh"]);
     git(worker, &["commit", "-qm", "cancel"]);
+    let revision = String::from_utf8(
+        output(
+            Command::new("git")
+                .current_dir(worker)
+                .args(["rev-parse", "HEAD"]),
+            0,
+        )
+        .stdout,
+    )
+    .unwrap();
+    let mut events = Command::new("docker")
+        .args([
+            "events",
+            "--since",
+            "0",
+            "--filter",
+            "type=container",
+            "--filter",
+            "event=start",
+            "--filter",
+            &format!("label=io.agentflow.revision={}", revision.trim()),
+            "--filter",
+            "label=io.agentflow.role=build",
+            "--filter",
+            &format!(
+                "label=io.agentflow.session={}",
+                session["session_id"].as_str().unwrap()
+            ),
+            "--format",
+            "{{.Actor.ID}}",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stream = events.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        if BufReader::new(stream).read_line(&mut line).is_ok() && !line.trim().is_empty() {
+            let _ = send.send(line.trim().to_owned());
+        }
+    });
     let child = cli()
         .args([
             "run",
@@ -260,40 +305,26 @@ fn durable_evidence_survives_cleanup_and_reports_actual_test_cases() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let ready = loop {
-        let db = Connection::open(state.join("registry.sqlite3")).unwrap();
-        let id=db.query_row("SELECT o.docker_id FROM resources o JOIN runs r ON r.id=o.run WHERE r.state='running' AND o.role='build' AND o.docker_id IS NOT NULL",[],|row|row.get::<_,String>(0)).ok();
-        drop(db);
-        if let Some(id) = id {
-            let status = Command::new("docker")
-                .args([
-                    "container",
-                    "inspect",
-                    "--format",
-                    "{{.State.Running}}",
-                    &id,
-                ])
-                .output()
-                .unwrap();
-            if status.status.success() && status.stdout == b"true\n" {
-                break true;
-            }
-        }
-        if std::time::Instant::now() >= ready_by {
-            break false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    };
-    if ready {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
+    let started = receive.recv_timeout(Duration::from_secs(20));
+    let _ = events.kill();
+    let _ = events.wait();
+    reader.join().unwrap();
+    let ready = started.map(|container| {
+        Command::new("docker").args([
+            "exec", &container, "/bin/sh", "-c",
+            "set -eu; mkfifo /tmp/agentflow-ready 2>/dev/null || test -p /tmp/agentflow-ready; cat /tmp/agentflow-ready",
+        ]).output().unwrap()
+    });
     output(
         Command::new("kill").arg("-INT").arg(child.id().to_string()),
         0,
     );
     let cancelled = child.wait_with_output().unwrap();
-    assert!(ready, "container did not start in the bounded fixture");
+    let ready = ready.expect("container did not start in the bounded fixture");
+    assert!(
+        ready.status.success() && ready.stdout == b"ready\n",
+        "container did not acknowledge the log marker: {ready:?}"
+    );
     assert_eq!(
         cancelled.status.code(),
         Some(130),
