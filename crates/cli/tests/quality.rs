@@ -390,6 +390,21 @@ fn verified_integration_requires_current_signed_gates_and_rebuilds_after_conflic
     );
     assert_eq!(conflict["state"], "conflicted");
     let id = conflict["id"].as_str().unwrap();
+    let action = json(
+        fixture.cli().args([
+            "session",
+            "wait",
+            "--id",
+            &fixture.session_id,
+            "--until",
+            "action-required",
+            "--timeout-seconds",
+            "0",
+        ]),
+        0,
+    );
+    assert_eq!(action["event"]["reason"]["code"], "integration_conflict");
+    assert_eq!(action["event"]["payload"]["candidate_id"], id);
     let merged_path = Path::new(conflict["worktree"].as_str().unwrap());
     let unresolved = git(merged_path, &["ls-files", "--unmerged"]);
     assert!(!unresolved.is_empty());

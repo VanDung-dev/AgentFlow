@@ -69,7 +69,7 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
 
     let policy = root.join("policy.toml");
     fs::write(&policy, format!(
-        "[execution]\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=12\n[providers]\ncodex_auth_file={}\n[agents]\nmax_workers=2\nmax_attempts=2\ntimeout_seconds=20\n",
+        "[execution]\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=12\n[providers]\ncodex_auth_file={}\n[agents]\nmax_workers=2\nmax_attempts=2\ntimeout_seconds=20\n[resources]\nmax_workloads=1\n",
         serde_json::to_string(&auth).unwrap()
     )).unwrap();
     let mut prefix = vec![bin.clone()];
@@ -245,6 +245,20 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
     }
     let status = json_output(cli().args(["session", "status", "--id", id]), 0);
     assert_eq!(status, report);
+    let journal = command(cli().args(["session", "watch", "--id", id, "--jsonl"]), 0);
+    let events: Vec<Value> = String::from_utf8(journal.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event_type"] == "task.deferred"
+                && event["payload"]["state"] == "waiting"),
+        "the overlapping validations should defer one committed worker"
+    );
+    assert_eq!(lookup("second")["attempts"], 1);
     let durable = json_output(cli().args(["session", "report", "--id", id]), 0);
     assert_eq!(durable["plan_available"], true);
     assert_eq!(durable["tasks"].as_array().unwrap().len(), 8);

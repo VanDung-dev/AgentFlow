@@ -5,6 +5,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
+    time::Duration,
 };
 
 use agentflow_core::{
@@ -13,7 +14,7 @@ use agentflow_core::{
     error::{Error, ErrorCode, Result},
     evidence, execution, migration, orchestration, project, provider, recovery, worktree,
 };
-use clap::{Parser, Subcommand, error::ErrorKind};
+use clap::{Parser, Subcommand, ValueEnum, error::ErrorKind};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -89,6 +90,9 @@ enum Action {
         /// Authorize sending task context and accessible source to the selected provider.
         #[arg(long)]
         allow_remote_inference: bool,
+        /// Supervise recoverable resource deferrals until progress or external action is required.
+        #[arg(long)]
+        wait: bool,
     },
     /// Read or control one orchestration session.
     Session {
@@ -135,6 +139,29 @@ enum SessionAction {
         #[arg(long)]
         id: uuid::Uuid,
     },
+    /// Replay committed events as JSON Lines, optionally following new records.
+    Watch {
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        #[arg(long)]
+        follow: bool,
+        /// Output complete JSON Lines (also the default format for watch).
+        #[arg(long)]
+        jsonl: bool,
+    },
+    /// Wait for terminal completion or a condition requiring external action.
+    Wait {
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long, value_enum, default_value = "terminal")]
+        until: WaitCondition,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+    },
     /// Request cancellation of a session or one explicitly selected task.
     Cancel {
         #[arg(long)]
@@ -142,6 +169,12 @@ enum SessionAction {
         #[arg(long)]
         task: Option<String>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum WaitCondition {
+    Terminal,
+    ActionRequired,
 }
 
 #[derive(Subcommand)]
@@ -214,6 +247,9 @@ async fn main() -> ExitCode {
         cli.command,
         Action::Run { .. }
             | Action::Orchestrate { .. }
+            | Action::Session {
+                action: SessionAction::Watch { .. } | SessionAction::Wait { .. }
+            }
             | Action::Quality(cli_quality::QualityOptions {
                 action: cli_quality::QualityAction::Check { .. },
                 ..
@@ -405,9 +441,10 @@ async fn execute(cli: Cli) -> Result<u8> {
             manifest,
             plan,
             allow_remote_inference,
+            wait,
         } => {
             let result =
-                orchestration::run(&config, plan, manifest, *allow_remote_inference).await?;
+                orchestration::run(&config, plan, manifest, *allow_remote_inference, *wait).await?;
             report_session(cli.json, &result)?;
             return Ok(result.exit_code());
         }
@@ -430,6 +467,48 @@ async fn execute(cli: Cli) -> Result<u8> {
             }
             .map_err(output_error)?;
             return Ok(0);
+        }
+        Action::Session {
+            action:
+                SessionAction::Watch {
+                    id,
+                    after,
+                    follow,
+                    jsonl: _,
+                },
+        } => return watch_session(&config, *id, *after, *follow).await,
+        Action::Session {
+            action:
+                SessionAction::Wait {
+                    id,
+                    until,
+                    after,
+                    timeout_seconds,
+                },
+        } => {
+            let report = orchestration::events::wait(
+                &config,
+                *id,
+                *after,
+                match until {
+                    WaitCondition::Terminal => orchestration::events::Until::Terminal,
+                    WaitCondition::ActionRequired => orchestration::events::Until::ActionRequired,
+                },
+                timeout_seconds.map(Duration::from_secs),
+            )
+            .await?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                write_json(&mut out, &report)
+            } else {
+                writeln!(
+                    out,
+                    "Session {} {:?}, cursor {}, underlying exit {:?}",
+                    report.session_id, report.status, report.next_cursor, report.session_exit_code
+                )
+            }
+            .map_err(output_error)?;
+            return Ok(report.exit_code());
         }
         Action::Evidence { action } => {
             let mut out = io::stdout().lock();
@@ -605,6 +684,35 @@ fn report_session(json: bool, report: &orchestration::SessionStatus) -> Result<(
         human::orchestration(&mut out, report)
     }
     .map_err(output_error)
+}
+
+async fn watch_session(config: &Config, id: uuid::Uuid, after: u64, follow: bool) -> Result<u8> {
+    let mut stream = orchestration::events::EventStream::open(config, id, after)?;
+    let mut output = io::stdout().lock();
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        tokio::select! {biased;signal=&mut interrupt=>{signal.map_err(|_|Error::new(ErrorCode::Io,"Could not install the event-watch interrupt handler."))?;return Ok(130);},()=std::future::ready(())=>{}}
+        let events = stream.next_batch()?;
+        if events.is_empty() {
+            if !follow {
+                return Ok(0);
+            }
+            tokio::select! {
+                biased;
+                signal=&mut interrupt=>{signal.map_err(|_|Error::new(ErrorCode::Io,"Could not install the event-watch interrupt handler."))?;return Ok(130);}
+                ()=orchestration::events::EventStream::sleep_for_events()=>{}
+            }
+        } else {
+            for event in events {
+                serde_json::to_writer(&mut output, &event)
+                    .map_err(|_| output_error(io::Error::other("Could not write event")))?;
+                writeln!(output)
+                    .and_then(|()| output.flush())
+                    .map_err(output_error)?;
+            }
+        }
+    }
 }
 
 fn output_error(_: io::Error) -> Error {
