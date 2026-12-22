@@ -1,9 +1,22 @@
 use std::io::{self, Write};
 
-use agentflow_core::{config::Config, error::Result, orchestration::goals};
-use clap::Subcommand;
+use agentflow_core::{
+    config::{
+        Config,
+        inference::{BudgetMode, BudgetPolicy},
+    },
+    error::Result,
+    orchestration::goals,
+};
+use clap::{Subcommand, ValueEnum};
 
 use crate::{output_error, write_json};
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum InferenceBudgetMode {
+    Strict,
+    BestEffort,
+}
 
 #[derive(Subcommand)]
 pub enum GoalAction {
@@ -17,6 +30,19 @@ pub enum GoalAction {
         acceptance: Vec<String>,
         #[arg(long)]
         deadline_unix_seconds: Option<u64>,
+        #[arg(long)]
+        max_total_tokens: Option<u64>,
+        #[arg(long)]
+        max_output_tokens: Option<u64>,
+        #[arg(long)]
+        max_repair_attempts: Option<u32>,
+        #[arg(long, value_enum, default_value = "strict")]
+        budget_mode: InferenceBudgetMode,
+    },
+    /// Retrieve the compact inference budget and usage summary.
+    Budget {
+        #[arg(long)]
+        id: String,
     },
     /// Retrieve the Goal and its current verification status.
     Status {
@@ -44,8 +70,25 @@ pub async fn execute(config: &Config, action: &GoalAction, json: bool) -> Result
         objective,
         acceptance,
         deadline_unix_seconds,
+        max_total_tokens,
+        max_output_tokens,
+        max_repair_attempts,
+        budget_mode,
     } = action
     {
+        let inference_budget = (max_total_tokens.is_some()
+            || max_output_tokens.is_some()
+            || max_repair_attempts.is_some())
+        .then_some(BudgetPolicy {
+            mode: match budget_mode {
+                InferenceBudgetMode::Strict => BudgetMode::Strict,
+                InferenceBudgetMode::BestEffort => BudgetMode::BestEffort,
+            },
+            max_total_tokens: *max_total_tokens,
+            max_output_tokens: *max_output_tokens,
+            max_repair_attempts: *max_repair_attempts,
+            deadline_unix_seconds: None,
+        });
         let goal = goals::create(
             config,
             goals::Definition {
@@ -53,6 +96,7 @@ pub async fn execute(config: &Config, action: &GoalAction, json: bool) -> Result
                 objective,
                 acceptance,
                 deadline_unix_seconds: *deadline_unix_seconds,
+                inference_budget,
             },
         )?;
         let mut out = io::stdout().lock();
@@ -64,6 +108,17 @@ pub async fn execute(config: &Config, action: &GoalAction, json: bool) -> Result
         .map_err(output_error)?;
         return Ok(0);
     }
+    if let GoalAction::Budget { id } = action {
+        let budget = goals::budget(config, id)?;
+        let mut out = io::stdout().lock();
+        if json {
+            write_json(&mut out, &budget)
+        } else {
+            writeln!(out, "Goal {} inference: {:?} total tokens ({}); {} provider attempts. Remaining accounted total {:?}, output {:?}.",
+                id, budget.usage.total_tokens(), budget.usage.availability(), budget.attempts, budget.remaining_total_tokens, budget.remaining_output_tokens)
+        }.map_err(output_error)?;
+        return Ok(0);
+    }
     let (report, code) = match action {
         GoalAction::Status { id } | GoalAction::Report { id } => {
             (goals::report(config, id).await?, 0)
@@ -73,7 +128,7 @@ pub async fn execute(config: &Config, action: &GoalAction, json: bool) -> Result
             let code = u8::from(!report.completed());
             (report, code)
         }
-        GoalAction::Create { .. } => unreachable!(),
+        GoalAction::Create { .. } | GoalAction::Budget { .. } => unreachable!(),
     };
     let mut out = io::stdout().lock();
     if json {

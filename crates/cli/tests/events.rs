@@ -1,3 +1,7 @@
+#[path = "support/child.rs"]
+mod child;
+use child::ChildGuard;
+
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::{
@@ -9,7 +13,6 @@ use std::{
 use std::{
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    process::Child,
     sync::mpsc,
     time::Duration,
 };
@@ -355,48 +358,6 @@ fn goal_binding_replays_and_replanning_preserves_previous_sessions() {
     );
     assert_eq!(report["provider_attempts"], 0);
     assert!(report["inference_tokens"].is_null());
-}
-
-struct ChildGuard(Option<Child>);
-impl ChildGuard {
-    fn start(command: &mut Command) -> Self {
-        Self(Some(
-            command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        ))
-    }
-    fn finish(mut self) -> Output {
-        self.0.take().unwrap().wait_with_output().unwrap()
-    }
-    fn interrupt(&self) {
-        if let Some(child) = &self.0 {
-            let _ = Command::new("kill")
-                .args(["-INT", &child.id().to_string()])
-                .output();
-        }
-    }
-    fn take_stdout(&mut self) -> std::process::ChildStdout {
-        self.0.as_mut().unwrap().stdout.take().unwrap()
-    }
-}
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.interrupt();
-        if let Some(mut child) = self.0.take() {
-            let id = child.id().to_string();
-            let (send, receive) = mpsc::channel();
-            let waiter = std::thread::spawn(move || {
-                let _ = send.send(child.wait());
-            });
-            if receive.recv_timeout(Duration::from_secs(10)).is_err() {
-                let _ = Command::new("kill").args(["-TERM", &id]).output();
-            }
-            waiter.join().unwrap();
-        }
-    }
 }
 
 fn provider_fixture(path: &Path, calls: &Path, gate: Option<&Path>) {

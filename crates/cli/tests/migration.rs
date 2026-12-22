@@ -133,6 +133,12 @@ fn migrates_only_verified_inactive_sessions_and_resumes_import_idempotently() {
     let run = Uuid::new_v4().to_string();
     db.execute("INSERT INTO runs(id,engine,project,session,worker,revision,snapshot,base_image,limits,build_script,test_script,state) VALUES(?1,'fixture',?2,?3,'worker-01',?4,'snapshot','image','{}','build.sh','test.sh','finished')",params![run,project,id,text(&eligible,"base_commit")]).unwrap();
     db.execute("INSERT INTO evidence VALUES(?1,'build','{\"status\":\"passed\",\"logs\":\"discarded_by_policy\"}')",[&run]).unwrap();
+    let budget = serde_json::json!({"mode":"best_effort","max_total_tokens":500}).to_string();
+    let usage = serde_json::json!({"kind":"measured","input_tokens":20,"output_tokens":10,"cached_input_tokens":null}).to_string();
+    db.execute("INSERT INTO orchestration_sessions(id,manifest,plan_digest,provider,inference_budget) VALUES(?1,?2,'digest','codex',?3)",params![id,text(&eligible,"manifest"),budget]).unwrap();
+    db.execute("INSERT INTO orchestration_tasks(session,id,worker,priority,state,attempts,inference_budget) VALUES(?1,'task','worker-01',50,'passed',1,?2)",params![id,budget]).unwrap();
+    db.execute("INSERT INTO orchestration_attempts(session,task,attempt,source_commit,status) VALUES(?1,'task',1,?2,'committed')",params![id,text(&eligible,"base_commit")]).unwrap();
+    db.execute("INSERT INTO inference_turns(session,task,attempt,state,reserved_total_tokens,usage,outcome) VALUES(?1,'task',1,'settled',500,?2,'completed')",params![id,usage]).unwrap();
     db.execute("INSERT INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES(?1,?2,'digest','codex')",params![text(&active,"session_id"),text(&active,"manifest")]).unwrap();
     db.execute("INSERT INTO orchestration_tasks(session,id,worker,priority,state) VALUES(?1,'task','worker-01',50,'queued')",[text(&active,"session_id")]).unwrap();
     let ambiguous = Uuid::new_v4().to_string();
@@ -215,11 +221,27 @@ fn migrates_only_verified_inactive_sessions_and_resumes_import_idempotently() {
             .unwrap(),
         new.to_str().unwrap()
     );
+    let migrated_budget: String = db
+        .query_row(
+            "SELECT inference_budget FROM orchestration_sessions WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let migrated_usage: String = db
+        .query_row(
+            "SELECT usage FROM inference_turns WHERE session=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(migrated_budget, budget);
+    assert_eq!(migrated_usage, usage);
     drop(db);
     assert_eq!(json(migrate().arg("--apply"), 0), report);
     // Recreate the boundary after Git relocation and before an import commit.
     let failed_import = Connection::open(a.join(".agentflow/registry.sqlite3")).unwrap();
-    failed_import.execute_batch("DELETE FROM evidence; DELETE FROM runs; DELETE FROM workers; DELETE FROM sessions; DELETE FROM migration_imports; CREATE TRIGGER reject_import BEFORE INSERT ON evidence BEGIN SELECT RAISE(ABORT,'fixture interruption'); END;").unwrap();
+    failed_import.execute_batch("DELETE FROM inference_turns; DELETE FROM orchestration_attempts; DELETE FROM orchestration_tasks; DELETE FROM orchestration_sessions; DELETE FROM evidence; DELETE FROM runs; DELETE FROM workers; DELETE FROM sessions; DELETE FROM migration_imports; CREATE TRIGGER reject_import BEFORE INSERT ON evidence BEGIN SELECT RAISE(ABORT,'fixture interruption'); END;").unwrap();
     drop(failed_import);
     fs::rename(
         a.join(".agentflow/migration.complete.json"),

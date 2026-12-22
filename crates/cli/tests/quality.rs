@@ -1,8 +1,15 @@
+#[path = "support/child.rs"]
+mod child;
+use child::ChildGuard;
+
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::mpsc,
+    time::Duration,
 };
 
 use rusqlite::Connection;
@@ -101,7 +108,7 @@ impl Fixture {
             ("ci/build.sh", "set -eu\ncat common.txt > artifact\n"),
             (
                 "ci/unit.sh",
-                "set -eu\ncmp common.txt artifact\nif test -e broken.txt; then exit 41; fi\n",
+                "set -eu\ncmp common.txt artifact\nif test -e broken.txt; then printf 'remove broken fixture marker\\n' >&2; exit 41; fi\n",
             ),
             ("ci/static.sh", "set -eu\ntest -s common.txt\n"),
             ("ci/security.sh", "set -eu\ntest ! -e private.pem\n"),
@@ -571,22 +578,39 @@ fn goal_requires_all_current_proposals_and_explicit_acceptance_across_sessions()
     fs::write(&auth, "{}").unwrap();
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
     let config = fs::read_to_string(&fixture.config).unwrap();
-    fs::write(&fixture.config,format!("{config}\n[providers]\ncodex_auth_file={}\n[agents]\nmax_workers=1\ntimeout_seconds=20\n[[evidence.artifacts]]\nname='built-artifact'\nphase='build'\npath='artifact'\nformat='text'\nrequired=true\n",serde_json::to_string(&auth).unwrap())).unwrap();
+    fs::write(&fixture.config,format!("{config}\n[providers]\ncodex_auth_file={}\n[agents]\nmax_workers=1\ntimeout_seconds=30\nmax_attempts=3\nmax_validation_attempts=3\nmax_repair_attempts=1\nrepair_enabled=true\n[[evidence.artifacts]]\nname='built-artifact'\nphase='build'\npath='artifact'\nformat='text'\nrequired=true\n",serde_json::to_string(&auth).unwrap())).unwrap();
     let provider_dir = fixture.root.join("bin");
     fs::create_dir(&provider_dir).unwrap();
     let calls = fixture.root.join("provider-calls");
-    let mut script = format!(
-        "#!/bin/sh\nset -eu\ncase \"$1\" in\n--version) printf '%s\\n' 'codex-cli 0.177.4'; exit ;;\nexec) printf '%s\\n' '--json --ephemeral --output-schema --skip-git-repo-check'; exit ;;\nsandbox) if [ \"$2\" = --help ]; then printf '%s\\n' '--permission-profile --include-managed-config'; fi; exit ;;\nmcp) printf '%s\\n' '[]'; exit ;;\n--strict-config) ;;\n*) exit 88 ;;\nesac\n/bin/cat >/dev/null\nprintf 'call\\n' >> '{}'\n",
-        calls.to_string_lossy().replace('\'', "'\"'\"'")
+    let mut script = String::from(
+        "#!/bin/sh\nset -eu\ncase \"$1\" in\n--version) printf '%s\\n' 'codex-cli 0.177.4'; exit ;;\nexec) printf '%s\\n' '--json --ephemeral --output-schema --skip-git-repo-check'; exit ;;\nsandbox) if [ \"$2\" = --help ]; then printf '%s\\n' '--permission-profile --include-managed-config'; fi; exit ;;\nmcp) printf '%s\\n' '[]'; exit ;;\n--strict-config) ;;\n*) exit 88 ;;\nesac\ninput=$(/bin/cat)\n",
     );
+    let poll_event =
+        serde_json::json!({"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":10}});
+    script.push_str(&format!("case \"$input\" in *'\"id\":\"status-poll\"'*) printf '%s\\n' '{poll_event}'; exit ;; esac\n"));
+    script.push_str(&format!(
+        "printf 'call\\n' >> '{}'\n",
+        calls.to_string_lossy().replace('\'', "'\"'\"'")
+    ));
     for event in [
         serde_json::json!({"type":"thread.started","thread_id":"d7cf705a-eaa0-4ccf-93a5-2c171f81f410"}),
         serde_json::json!({"type":"turn.started"}),
-        serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":serde_json::json!({"edits":[{"path":"common.txt","content":"one\ntwo\n"},{"path":"feature-a.txt","content":"a\n"},{"path":"feature-b.txt","content":"b\n"}]}).to_string()}}),
-        serde_json::json!({"type":"turn.completed"}),
     ] {
         script.push_str(&format!("printf '%s\\n' '{event}'\n"));
     }
+    let edits = serde_json::json!([{"path":"common.txt","content":"one\ntwo\n"},{"path":"feature-a.txt","content":"a\n"},{"path":"feature-b.txt","content":"b\n"}]);
+    let mut broken = edits.clone();
+    broken
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"path":"broken.txt","content":"repair fixture\n"}));
+    let proposal = |edits: Value| serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":serde_json::json!({"edits":edits}).to_string()}});
+    let repair = proposal(serde_json::json!([{"path":"broken.txt","content":null}]));
+    let broken = proposal(broken);
+    let success = proposal(edits);
+    script.push_str(&format!("case \"$input\" in *'\"repair\":'*) printf '%s\\n' '{repair}' ;; *'\"id\":\"first-goal-task\"'*) printf '%s\\n' '{broken}' ;; *) printf '%s\\n' '{success}' ;; esac\n"));
+    let usage = serde_json::json!({"type":"turn.completed","usage":{"input_tokens":80,"cached_input_tokens":20,"output_tokens":20}});
+    script.push_str(&format!("printf '%s\\n' '{usage}'\n"));
     let provider = provider_dir.join("codex");
     fs::write(&provider, script).unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
@@ -606,24 +630,220 @@ fn goal_requires_all_current_proposals_and_explicit_acceptance_across_sessions()
             "First revision accepted",
             "--acceptance",
             "Second revision accepted",
+            "--budget-mode",
+            "best-effort",
+            "--max-total-tokens",
+            "300",
+            "--max-output-tokens",
+            "60",
+            "--max-repair-attempts",
+            "1",
         ]),
         0,
     );
     let goal_id = goal["id"].as_str().unwrap();
     let orchestrate = |fixture: &Fixture, task: &str| {
         let plan = fixture.root.join(format!("{task}.toml"));
-        fs::write(&plan,format!("[validation]\nbase_image='{base}'\nbuild_script='ci/build.sh'\ntest_script='ci/unit.sh'\n[[tasks]]\nid='{task}'\nworker='worker-01'\ndescription='Implement fixture'\nacceptance=['Build and unit gate pass']\nscope=['common.txt','feature-a.txt','feature-b.txt']\n")).unwrap();
-        let report = json(
-            fixture
+        fs::write(&plan,format!("[inference_budget]\nmode='best_effort'\nmax_total_tokens=200\n[validation]\nbase_image='{base}'\nbuild_script='ci/build.sh'\ntest_script='ci/unit.sh'\n[[tasks]]\nid='{task}'\nworker='worker-01'\ndescription='Implement fixture'\nacceptance=['Build and unit gate pass']\nscope=['common.txt','feature-a.txt','feature-b.txt','broken.txt']\n[tasks.inference_budget]\nmode='best_effort'\nmax_output_tokens=40\n")).unwrap();
+        let mut command = fixture.cli();
+        command
+            .env("PATH", &path)
+            .args(["orchestrate", "--manifest", &fixture.manifest, "--plan"])
+            .arg(plan)
+            .args(["--allow-remote-inference", "--wait", "--goal", goal_id]);
+        let report = if task == "first-goal-task" {
+            let blocker = uuid::Uuid::new_v4().to_string();
+            let db = Connection::open(fixture.state.join("registry.sqlite3")).unwrap();
+            db.execute("INSERT INTO orchestration_sessions(id,manifest,plan_digest,provider) VALUES(?1,'fixture','fixture','codex')",[&blocker]).unwrap();
+            db.execute("INSERT INTO orchestration_tasks(session,id,worker,priority,state,agent_limit) VALUES(?1,'capacity-holder','worker-01',100,'running',1)",[&blocker]).unwrap();
+            drop(db);
+            let mut watcher = ChildGuard::start(fixture.cli().args([
+                "session",
+                "watch",
+                "--id",
+                &fixture.session_id,
+                "--follow",
+                "--jsonl",
+            ]));
+            let stream = BufReader::new(watcher.take_stdout());
+            let (send, receive) = mpsc::channel::<Value>();
+            let reader = std::thread::spawn(move || {
+                for line in stream.lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    if send.send(serde_json::from_str(&line).unwrap()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let supervisor = ChildGuard::start(&mut command);
+            let deferred = loop {
+                let event = receive
+                    .recv_timeout(Duration::from_secs(45))
+                    .expect("Goal resource deferral");
+                if event["event_type"] == "task.deferred" && event["task_id"] == task {
+                    break event;
+                }
+            };
+            assert!(
+                !calls.exists(),
+                "wait admission must not dispatch a provider"
+            );
+            let during_wait = json(fixture.cli().args(["status"]), 0);
+            // Defined polling baseline: three fixture model status requests at
+            // the same deferred checkpoint, with actual fixture usage receipts.
+            let mut baseline_tokens = 0;
+            for _ in 0..3 {
+                let mut model = Command::new(&provider)
+                    .arg("--strict-config")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                model
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(br#"{"task":{"id":"status-poll"}}"#)
+                    .unwrap();
+                let response = model.wait_with_output().unwrap();
+                assert!(response.status.success());
+                let receipt: Value = serde_json::from_slice(&response.stdout).unwrap();
+                baseline_tokens += receipt["usage"]["input_tokens"].as_u64().unwrap()
+                    + receipt["usage"]["output_tokens"].as_u64().unwrap();
+            }
+            assert_eq!(baseline_tokens, 150);
+            let db = Connection::open(fixture.state.join("registry.sqlite3")).unwrap();
+            db.execute("UPDATE orchestration_tasks SET state='passed' WHERE session=?1 AND id='capacity-holder'",[&blocker]).unwrap();
+            drop(db);
+            let waited_output = fixture
                 .cli()
-                .env("PATH", &path)
-                .args(["orchestrate", "--manifest", &fixture.manifest, "--plan"])
-                .arg(plan)
-                .args(["--allow-remote-inference", "--wait", "--goal", goal_id]),
-            0,
-        );
+                .args([
+                    "session",
+                    "wait",
+                    "--id",
+                    &fixture.session_id,
+                    "--until",
+                    "terminal",
+                    "--timeout-seconds",
+                    "60",
+                ])
+                .output()
+                .unwrap();
+            if !waited_output.status.success() {
+                let status = json(
+                    fixture
+                        .cli()
+                        .args(["session", "status", "--id", &fixture.session_id]),
+                    0,
+                );
+                let replay = output(
+                    fixture.cli().args([
+                        "session",
+                        "watch",
+                        "--id",
+                        &fixture.session_id,
+                        "--jsonl",
+                    ]),
+                    0,
+                );
+                supervisor.interrupt();
+                let stopped = supervisor.finish();
+                panic!(
+                    "Goal wait failed: {}\nstatus: {status}\ncoordinator: {}\nevents: {}",
+                    String::from_utf8_lossy(&waited_output.stdout),
+                    String::from_utf8_lossy(&stopped.stderr),
+                    String::from_utf8_lossy(&replay.stdout)
+                );
+            }
+            let waited: Value = serde_json::from_slice(&waited_output.stdout).unwrap();
+            let complete = supervisor.finish();
+            assert_eq!(
+                complete.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&complete.stderr)
+            );
+            watcher.interrupt();
+            assert_eq!(watcher.finish().status.code(), Some(130));
+            reader.join().unwrap();
+            let replay = output(
+                fixture.cli().args([
+                    "session",
+                    "watch",
+                    "--id",
+                    &fixture.session_id,
+                    "--after",
+                    &deferred["sequence"].as_u64().unwrap().to_string(),
+                    "--jsonl",
+                ]),
+                0,
+            );
+            let events: Vec<Value> = String::from_utf8(replay.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["event_type"] == "task.repair_requested")
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["event_type"] == "session.completed")
+                    .count(),
+                1
+            );
+            assert!(
+                events
+                    .windows(2)
+                    .all(|pair| pair[0]["sequence"].as_u64().unwrap()
+                        < pair[1]["sequence"].as_u64().unwrap())
+            );
+            let start = events
+                .iter()
+                .find(|e| {
+                    e["event_type"] == "task.transition" && e["payload"]["state"] == "running"
+                })
+                .unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["event_type"] == "inference.usage_recorded")
+                    .count(),
+                2
+            );
+            let delay = start["recorded_at_ms"]
+                .as_u64()
+                .unwrap()
+                .saturating_sub(deferred["recorded_at_ms"].as_u64().unwrap());
+            eprintln!(
+                "Phase 13 Goal wait: deferral {} ms; delivery {} ms; 0 idle provider calls versus 3 deterministic polling calls / {} fixture tokens; wait sample CPU {:?}, memory headroom {:?}, storage {:?}",
+                delay,
+                waited["event_latency_ms"],
+                baseline_tokens,
+                during_wait["engines"][0]["report"]["sample"]["host_cpu_used_percent"],
+                during_wait["engines"][0]["report"]["sample"]["host_memory_headroom_bytes"],
+                during_wait["engines"][0]["report"]["sample"]["workspace_filesystem"]["available_bytes"]
+            );
+            serde_json::from_slice(&complete.stdout).unwrap()
+        } else {
+            json(&mut command, 0)
+        };
         assert_eq!(report["goal_id"], goal_id);
         assert_eq!(report["tasks"][0]["state"], "passed");
+        if task == "first-goal-task" {
+            assert_eq!(report["tasks"][0]["attempts"], 2);
+            assert_eq!(report["tasks"][0]["validation_attempts"], 2);
+            assert_eq!(
+                report["tasks"][0]["inference"]["usage"]["measured_turns"],
+                2
+            );
+            assert_eq!(report["inference"]["accounted_total_tokens"], 200);
+        }
         report["tasks"][0]["result_commit"]
             .as_str()
             .unwrap()
@@ -792,7 +1012,16 @@ fn goal_requires_all_current_proposals_and_explicit_acceptance_across_sessions()
         0,
     );
     assert_eq!(report["ready_for_confirmation"], true, "{report}");
-    assert_eq!(report["provider_attempts"], 2);
+    assert_eq!(report["provider_attempts"], 3);
+    assert_eq!(report["inference_tokens"], 300);
+    assert_eq!(report["inference_usage_status"], "measured");
+    assert_eq!(report["inference_budget"]["remaining_total_tokens"], 0);
+    assert_eq!(report["inference_budget"]["remaining_output_tokens"], 0);
+    assert_eq!(report["inference_budget"]["repair_attempts"], 1);
+    let budget = json(fixture.cli().args(["goal", "budget", "--id", goal_id]), 0);
+    assert_eq!(budget["usage"]["measured_turns"], 3);
+    assert_eq!(budget["usage"]["measured_input_tokens"], 240);
+    assert_eq!(budget["usage"]["measured_output_tokens"], 60);
     let sessions = report["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
     let first = sessions
@@ -855,7 +1084,22 @@ fn goal_requires_all_current_proposals_and_explicit_acceptance_across_sessions()
             .iter()
             .all(|item| item["confirmed"] == true)
     );
-    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 3);
+    let retained_bytes: u64 = sessions
+        .iter()
+        .flat_map(|session| session["report"]["runs"].as_array().unwrap())
+        .flat_map(|run| run["files"].as_array().unwrap())
+        .filter_map(|file| file["size"].as_u64())
+        .sum();
+    let registry_bytes = fs::metadata(fixture.state.join("registry.sqlite3"))
+        .unwrap()
+        .len();
+    eprintln!(
+        "Phase 13 Goal: 3 provider turns / 300 fixture-reported tokens, polling baseline 450; {} retained evidence bytes, {} registry bytes; two verified proposals",
+        retained_bytes, registry_bytes
+    );
+    assert!(retained_bytes > 0);
+
     let replay = output(
         fixture
             .cli()

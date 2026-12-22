@@ -145,6 +145,15 @@ pub fn orchestration(
     if let Some(limits) = &report.concurrency {
         concurrency(out, limits)?;
     }
+    writeln!(
+        out,
+        "Inference: {:?} measured total tokens ({}); {} provider attempts, remaining accounted total {:?}, output {:?}",
+        report.inference.usage.total_tokens(),
+        report.inference.usage.availability(),
+        report.inference.attempts,
+        report.inference.remaining_total_tokens,
+        report.inference.remaining_output_tokens
+    )?;
     for task in &report.tasks {
         writeln!(out, "  {} ({}) {:?}", task.id, task.worker, task.state)?;
         if let Some(detail) = &task.detail {
