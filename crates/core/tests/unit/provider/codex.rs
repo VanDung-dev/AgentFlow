@@ -28,17 +28,47 @@ fn accepts_completed_events_and_rejects_failed_or_incomplete_turns() {
     let open = "{\"type\":\"thread.started\",\"thread_id\":\"a5e79f9e-cede-4a3f-8ab8-a16049ecf062\"}\n{\"type\":\"turn.started\"}\n";
     let item = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"edits\\\":[]}\"}}\n";
     assert!(
-        parse_events(format!("{open}{item}{{\"type\":\"turn.completed\"}}\n").as_bytes()).is_ok()
+        parse_fixture_events(format!("{open}{item}{{\"type\":\"turn.completed\"}}\n").as_bytes())
+            .is_ok()
     );
-    assert!(parse_events(format!("{open}{item}").as_bytes()).is_err());
+    assert!(parse_fixture_events(format!("{open}{item}").as_bytes()).is_err());
     assert!(
-        parse_events(format!("{open}{item}{{\"type\":\"turn.failed\"}}\n").as_bytes()).is_err()
+        parse_fixture_events(format!("{open}{item}{{\"type\":\"turn.failed\"}}\n").as_bytes())
+            .is_err()
     );
     assert!(
-        parse_events(
+        parse_fixture_events(
             format!("{open}{item}{{\"type\":\"turn.completed\"}}\n{{\"type\":\"error\"}}\n")
                 .as_bytes()
         )
         .is_err()
+    );
+}
+
+fn parse_fixture_events(bytes: &[u8]) -> Result<Output> {
+    parse_events(bytes, &mut Usage::default())
+}
+
+#[test]
+fn completed_usage_is_measured_even_when_edits_are_invalid() {
+    let open = "{\"type\":\"thread.started\",\"thread_id\":\"a5e79f9e-cede-4a3f-8ab8-a16049ecf062\"}\n{\"type\":\"turn.started\"}\n";
+    let completed = "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":80,\"cached_input_tokens\":20,\"output_tokens\":12}}\n";
+    let mut usage = Usage::default();
+    assert!(parse_events(format!("{open}{completed}").as_bytes(), &mut usage).is_err());
+    assert_eq!(usage.total_tokens(), Some(92));
+    assert_eq!(usage.cached_input_tokens, Some(20));
+    let mut unknown = Usage::default();
+    assert!(
+        parse_events(
+            format!("{open}{completed}{completed}").as_bytes(),
+            &mut unknown
+        )
+        .is_err()
+    );
+    assert_eq!(unknown.total_tokens(), None);
+    let invalid = serde_json::json!({"input_tokens":4,"cached_input_tokens":5,"output_tokens":1});
+    assert_eq!(
+        Usage::normalize(Selection::Codex, &invalid),
+        Usage::default()
     );
 }

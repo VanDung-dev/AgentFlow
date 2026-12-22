@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use tokio::{process::Command, sync::watch};
 
 use super::{
-    Capabilities, EDITS_SCHEMA, Job, Output, Provider, Selection, cancelled, decode_edits,
-    retain_lease_for_exec,
+    Capabilities, EDITS_SCHEMA, Job, Output, Provider, Selection, TurnOutcome, Usage,
+    UsageCapabilities, cancelled, decode_edits, retain_lease_for_exec,
 };
 use crate::{
     config::Config,
@@ -132,25 +132,38 @@ impl Adapter {
             } else {
                 "no_client_credentials"
             },
+            inference: UsageCapabilities::for_selection(if anthropic {
+                Selection::Anthropic
+            } else {
+                Selection::Ollama
+            }),
         }
     }
 
-    async fn run(&self, job: Job<'_>) -> Result<Output> {
+    async fn run(&self, job: Job<'_>, usage: &mut Usage) -> Result<Output> {
         let prompt = proposal_context(job.view, job.packet)?;
-        let (endpoint, request) = self.proposal_request(&prompt);
+        let (endpoint, request) =
+            self.proposal_request(&prompt, job.output_token_limit.unwrap_or(4096));
         let response = self
             .request(&endpoint, Some(request), job.timeout, Some(job.lease))
             .await?;
+        *usage = Usage::normalize(
+            match self.service {
+                Service::Anthropic { .. } => Selection::Anthropic,
+                Service::Ollama { .. } => Selection::Ollama,
+            },
+            &response,
+        );
         self.proposal_result(response)
     }
 
-    fn proposal_request(&self, prompt: &str) -> (String, Value) {
+    fn proposal_request(&self, prompt: &str, output_limit: u32) -> (String, Value) {
         let schema: Value = serde_json::from_str(EDITS_SCHEMA).expect("valid built-in schema");
         match self.service {
             Service::Anthropic { .. } => (
                 "https://api.anthropic.com/v1/messages".into(),
                 json!({
-                    "model": self.model, "max_tokens": 4096, "system": INSTRUCTIONS,
+                    "model": self.model, "max_tokens": output_limit, "system": INSTRUCTIONS,
                     "messages": [{"role": "user", "content": prompt}],
                     "output_config": {"format": {"type": "json_schema", "schema": schema}},
                 }),
@@ -160,7 +173,7 @@ impl Adapter {
                 json!({
                     "model": self.model, "stream": false, "format": schema, "keep_alive": 0,
                     "truncate": false, "shift": false,
-                    "options": {"num_predict": 4096, "num_ctx": 16384},
+                    "options": {"num_predict": output_limit, "num_ctx": 16384},
                     "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": prompt}],
                 }),
             ),
@@ -277,13 +290,15 @@ impl Provider for Adapter {
         &'a self,
         job: Job<'a>,
         cancel: watch::Receiver<bool>,
-    ) -> Pin<Box<dyn Future<Output = Result<Output>> + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = TurnOutcome> + 'a>> {
         Box::pin(async move {
-            tokio::select! {
+            let mut usage = Usage::default();
+            let result = tokio::select! {
                 biased;
                 () = cancelled(cancel) => Err(Error::new(ErrorCode::Cancelled, "Provider request cancelled.")),
-                result = self.run(job) => result,
-            }
+                result = self.run(job, &mut usage) => result,
+            };
+            TurnOutcome { result, usage }
         })
     }
 }

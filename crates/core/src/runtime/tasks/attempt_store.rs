@@ -8,7 +8,7 @@ use crate::{
 
 pub(super) fn history(db: &Connection, session: &str, task: &str) -> Result<Vec<Attempt>> {
     let mut query = db.prepare("SELECT attempt,source_commit,repair_run,provider_thread,intended_commit,result_commit,status FROM orchestration_attempts WHERE session=?1 AND task=?2 ORDER BY attempt").map_err(sql)?;
-    query
+    let mut history = query
         .query_map(params![session, task], |row| {
             Ok(Attempt {
                 attempt: row.get(0)?,
@@ -18,11 +18,16 @@ pub(super) fn history(db: &Connection, session: &str, task: &str) -> Result<Vec<
                 intended_commit: row.get(4)?,
                 result_commit: row.get(5)?,
                 status: row.get(6)?,
+                inference: None,
             })
         })
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql)
+        .map_err(sql)?;
+    for attempt in &mut history {
+        attempt.inference = super::inference::accounting(db, session, task, attempt.attempt)?;
+    }
+    Ok(history)
 }
 
 pub(super) fn latest_request(

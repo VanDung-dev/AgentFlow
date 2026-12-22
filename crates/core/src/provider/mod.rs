@@ -1,5 +1,7 @@
 mod codex;
 mod messages;
+mod usage;
+pub use usage::{Usage, UsageCapabilities, UsageKind};
 
 use std::{fs::File, future::Future, io, os::fd::RawFd, path::Path, pin::Pin};
 
@@ -82,6 +84,7 @@ pub struct Capabilities {
     pub command_network_policy: &'static str,
     pub filesystem_policy: &'static str,
     pub credential_policy: &'static str,
+    pub inference: UsageCapabilities,
 }
 
 pub struct Job<'a> {
@@ -89,6 +92,7 @@ pub struct Job<'a> {
     pub packet: &'a [u8],
     pub policy: &'a Config,
     pub(crate) timeout: std::time::Duration,
+    pub(crate) output_token_limit: Option<u32>,
     pub(crate) lease: &'a File,
 }
 
@@ -96,6 +100,11 @@ pub struct Job<'a> {
 pub(crate) struct Output {
     pub thread: String,
     pub edits: Vec<Edit>,
+}
+
+pub(crate) struct TurnOutcome {
+    pub result: Result<Output>,
+    pub usage: Usage,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,7 +126,7 @@ pub(crate) trait Provider {
         &'a self,
         job: Job<'a>,
         cancel: watch::Receiver<bool>,
-    ) -> Pin<Box<dyn Future<Output = Result<Output>> + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = TurnOutcome> + 'a>>;
 }
 
 pub(crate) async fn cancelled(mut receiver: watch::Receiver<bool>) {

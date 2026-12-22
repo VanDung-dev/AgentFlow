@@ -5,7 +5,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::inference::{self, BudgetReport, Scope};
 use crate::{
+    config::inference::BudgetPolicy,
     error::{Error, ErrorCode, Result},
     runtime::event_journal::{self as journal, Kind, Severity, Subject},
 };
@@ -26,6 +28,7 @@ pub struct Goal {
     pub objective: String,
     pub acceptance: Vec<String>,
     pub deadline_unix_seconds: Option<i64>,
+    pub inference_budget: Option<BudgetPolicy>,
     pub created_at: i64,
     pub completed_at: Option<i64>,
     pub status: &'static str,
@@ -57,6 +60,7 @@ pub struct Definition<'a> {
     pub objective: &'a str,
     pub acceptance: &'a [String],
     pub deadline_unix_seconds: Option<u64>,
+    pub inference_budget: Option<BudgetPolicy>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,8 +106,8 @@ impl<'a> GoalStore<'a> {
                 "That external Goal identifier already exists in this project.",
             ));
         }
-        tx.execute("INSERT INTO goals(id,project,external_id,objective,acceptance,deadline_unix_seconds) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![id.to_string(),project.to_string(),definition.external_id,definition.objective,serde_json::to_string(definition.acceptance).map_err(|_| invalid("Could not encode acceptance criteria."))?,definition.deadline_unix_seconds.map(|deadline| deadline as i64)]).map_err(sql_error)?;
+        tx.execute("INSERT INTO goals(id,project,external_id,objective,acceptance,deadline_unix_seconds,inference_budget) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![id.to_string(),project.to_string(),definition.external_id,definition.objective,serde_json::to_string(definition.acceptance).map_err(|_| invalid("Could not encode acceptance criteria."))?,definition.deadline_unix_seconds.map(|deadline| deadline as i64),inference::encode_policy(definition.inference_budget.as_ref())?]).map_err(sql_error)?;
         journal::emit(
             &tx,
             Kind::GoalCreated,
@@ -119,9 +123,9 @@ impl<'a> GoalStore<'a> {
     pub(crate) fn get(&self, project: Uuid, selector: &str) -> Result<Goal> {
         let id = resolve(self.db, project, selector)?
             .ok_or_else(|| invalid("Goal was not found in this project."))?;
-        let (external_id, objective, acceptance, deadline, created, completed, completion) = self.db.query_row(
-            "SELECT external_id,objective,acceptance,deadline_unix_seconds,created_at,completed_at,completion FROM goals WHERE id=?1 AND project=?2",
-            params![id.to_string(),project.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get::<_,String>(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_,Option<String>>(6)?))).map_err(sql_error)?;
+        let (external_id, objective, acceptance, deadline, created, completed, completion, inference_budget) = self.db.query_row(
+            "SELECT external_id,objective,acceptance,deadline_unix_seconds,created_at,completed_at,completion,inference_budget FROM goals WHERE id=?1 AND project=?2",
+            params![id.to_string(),project.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get::<_,String>(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_,Option<String>>(6)?,row.get::<_,Option<String>>(7)?))).map_err(sql_error)?;
         Ok(Goal {
             schema_version: 1,
             id,
@@ -131,6 +135,12 @@ impl<'a> GoalStore<'a> {
             acceptance: serde_json::from_str(&acceptance)
                 .map_err(|_| invalid("Invalid stored acceptance criteria."))?,
             deadline_unix_seconds: deadline,
+            inference_budget: inference_budget
+                .map(|raw| {
+                    serde_json::from_str(&raw)
+                        .map_err(|_| invalid("Invalid stored Goal inference budget."))
+                })
+                .transpose()?,
             created_at: created,
             completed_at: completed,
             status: if completed.is_some() {
@@ -145,6 +155,10 @@ impl<'a> GoalStore<'a> {
                 })
                 .transpose()?,
         })
+    }
+
+    pub(crate) fn budget(&self, goal: Uuid) -> Result<BudgetReport> {
+        inference::report(self.db, Scope::Goal(&goal.to_string()))
     }
 
     pub(crate) fn sessions(&self, goal: Uuid) -> Result<Vec<GoalSession>> {
@@ -166,7 +180,7 @@ impl<'a> GoalStore<'a> {
     }
 
     pub(crate) fn event_references(&self, session: Uuid) -> Result<Vec<EventReference>> {
-        let mut query = self.db.prepare("SELECT sequence,event_type,task,reason,payload FROM project_events WHERE session=?1 AND event_type IN ('task.deferred','task.repair_requested','session.action_required','session.recovered') ORDER BY sequence").map_err(sql_error)?;
+        let mut query = self.db.prepare("SELECT sequence,event_type,task,reason,payload FROM project_events WHERE session=?1 AND event_type IN ('task.deferred','task.repair_requested','session.action_required','session.recovered','inference.usage_recorded','inference.budget') ORDER BY sequence").map_err(sql_error)?;
         query
             .query_map([session.to_string()], |row| {
                 Ok((

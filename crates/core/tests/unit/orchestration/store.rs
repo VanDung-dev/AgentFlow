@@ -51,7 +51,12 @@ fn repair_request_and_commit_intent_have_atomic_history() {
         .transition("task", State::Queued, Update::default())
         .unwrap();
     configure_claim(&mut store, &config);
-    assert!(store.claim(&plan.tasks[0], &config, "base").unwrap());
+    assert!(
+        store
+            .claim(&plan.tasks[0], &config, "base")
+            .map(|decision| matches!(decision, Decision::Granted(_)))
+            .unwrap()
+    );
     store
         .transition(
             "task",
@@ -124,6 +129,7 @@ fn repair_request_and_commit_intent_have_atomic_history() {
     assert!(
         store
             .claim(&plan.tasks[0], &config, "failed-commit")
+            .map(|decision| matches!(decision, Decision::Granted(_)))
             .unwrap()
     );
     let claimed = store.load("task").unwrap();
@@ -253,6 +259,7 @@ fn task_events_commit_with_state_and_replay_across_registry_reopen() {
     assert!(
         store
             .claim(&plan.tasks[0], &Config::default(), "source")
+            .map(|decision| matches!(decision, Decision::Granted(_)))
             .unwrap()
     );
     for state in [
@@ -362,6 +369,7 @@ fn interrupted_coordinator_state_and_recovery_event_share_transaction() {
     assert!(
         store
             .claim(&plan.tasks[0], &Config::default(), "source")
+            .map(|decision| matches!(decision, Decision::Granted(_)))
             .unwrap()
     );
     store.db().execute_batch("CREATE TRIGGER reject_recovery BEFORE INSERT ON project_events WHEN NEW.event_type='session.recovered' BEGIN SELECT RAISE(ABORT,'fixture crash'); END;").unwrap();
@@ -434,7 +442,9 @@ fn provider_ceiling_is_transactional_and_released_at_proposal() {
                         .unwrap()
                         .into_tasks(session);
                     barrier.wait();
-                    peer.claim(task, config, "source").unwrap()
+                    peer.claim(task, config, "source")
+                        .map(|decision| matches!(decision, Decision::Granted(_)))
+                        .unwrap()
                 })
             })
             .collect();
@@ -449,7 +459,12 @@ fn provider_ceiling_is_transactional_and_released_at_proposal() {
     let paused = store.request_concurrency(&config, 0).unwrap();
     assert_eq!(paused.active_provider_turns, 1);
     assert_eq!(paused.effective_max_workers, 0);
-    assert!(!store.claim(loser, &config, "source").unwrap());
+    assert!(
+        !store
+            .claim(loser, &config, "source")
+            .map(|decision| matches!(decision, Decision::Granted(_)))
+            .unwrap()
+    );
     assert!(!store.load(&winner.id).unwrap().cancel_requested);
     assert_eq!(store.load(&loser.id).unwrap().attempts, 0);
     store
@@ -489,7 +504,12 @@ fn provider_ceiling_is_transactional_and_released_at_proposal() {
             [serde_json::to_string(&pressured).unwrap()],
         )
         .unwrap();
-    assert!(!store.claim(loser, &config, "source").unwrap());
+    assert!(
+        !store
+            .claim(loser, &config, "source")
+            .map(|decision| matches!(decision, Decision::Granted(_)))
+            .unwrap()
+    );
     let limited = store.report().unwrap().concurrency.unwrap();
     assert_eq!(limited.effective_max_workers, 0);
     assert_eq!(limited.reason, "resource_critical");
@@ -503,7 +523,12 @@ fn provider_ceiling_is_transactional_and_released_at_proposal() {
             [serde_json::to_string(&recovered).unwrap()],
         )
         .unwrap();
-    assert!(store.claim(loser, &config, "source").unwrap());
+    assert!(
+        store
+            .claim(loser, &config, "source")
+            .map(|decision| matches!(decision, Decision::Granted(_)))
+            .unwrap()
+    );
     assert_eq!(store.load(&winner.id).unwrap().state, State::Waiting);
     assert_eq!(
         store
@@ -615,4 +640,309 @@ fn concurrency_decisions_coalesce_and_requested_ceiling_survives_reopen() {
     assert_eq!(stale.resource_sample_age_ms, Some(10_000));
     assert!(!stale.provider_pause_resume);
     assert!(!stale.aggregate_provider_memory_and_pids);
+}
+
+fn inference_plan() -> Plan {
+    toml::from_str("[validation]\nbase_image='image'\nbuild_script='build.sh'\ntest_script='test.sh'\n[[tasks]]\nid='a'\nworker='worker-01'\ndescription='fixture'\nacceptance=['pass']\nscope=['a']\n[[tasks]]\nid='b'\nworker='worker-02'\ndescription='fixture'\nacceptance=['pass']\nscope=['b']\n").unwrap()
+}
+
+fn budget_goal(
+    registry: &mut Registry,
+    policy: crate::config::inference::BudgetPolicy,
+) -> (Uuid, Uuid) {
+    let project = Uuid::new_v4();
+    registry
+        .connection()
+        .execute(
+            "INSERT INTO projects VALUES(?1,'/fixture/.git')",
+            [project.to_string()],
+        )
+        .unwrap();
+    let goal = registry
+        .goals()
+        .create(
+            project,
+            crate::orchestration::goals::Definition {
+                external_id: None,
+                objective: "fixture",
+                acceptance: &["pass".into()],
+                deadline_unix_seconds: None,
+                inference_budget: Some(policy),
+            },
+        )
+        .unwrap();
+    (project, goal.id)
+}
+
+fn initialize_budget_session(
+    store: &mut Store,
+    plan: &Plan,
+    goal: Option<(Uuid, &str)>,
+    provider: &str,
+) {
+    store
+        .initialize(
+            Path::new("/fixture/session.json"),
+            plan,
+            "digest",
+            provider,
+            None,
+            goal.map(|(project, id)| {
+                (
+                    project,
+                    crate::orchestration::goals::BindingRequest {
+                        goal: id,
+                        supersedes: None,
+                    },
+                )
+            }),
+        )
+        .unwrap();
+    for task in &plan.tasks {
+        store
+            .transition(&task.id, State::Queued, Update::default())
+            .unwrap();
+    }
+}
+
+fn measured(input: u64, output: u64) -> crate::provider::Usage {
+    crate::provider::Usage {
+        kind: crate::provider::UsageKind::Measured,
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        cached_input_tokens: None,
+    }
+}
+
+#[test]
+fn strict_goal_output_reservations_are_atomic_across_sessions() {
+    use crate::config::inference::BudgetPolicy;
+    use crate::provider::Selection;
+    use std::sync::{Arc, Barrier};
+    let fixture = tempfile::tempdir().unwrap();
+    let directory = fixture.path().join("state");
+    let mut registry = Registry::open(Some(&directory), true).unwrap();
+    let (project, goal) = budget_goal(
+        &mut registry,
+        BudgetPolicy {
+            max_output_tokens: Some(5000),
+            ..Default::default()
+        },
+    );
+    let goal_id = goal.to_string();
+    let sessions = [Uuid::new_v4(), Uuid::new_v4()];
+    let mut config = Config::default();
+    config.providers.selected = Selection::Anthropic;
+    config.agents.max_workers = 4;
+    let plan = inference_plan();
+    for session in sessions {
+        let mut store = Registry::open(Some(&directory), false)
+            .unwrap()
+            .into_tasks(session);
+        initialize_budget_session(&mut store, &plan, Some((project, &goal_id)), "anthropic");
+        if session == sessions[0] {
+            configure_claim(&mut store, &config);
+        } else {
+            store.configure_concurrency(&config).unwrap();
+        }
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let grants = std::thread::scope(|scope| {
+        let claims: Vec<_> = sessions
+            .iter()
+            .map(|session| {
+                let directory = &directory;
+                let config = &config;
+                let task = &plan.tasks[0];
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let mut peer = Registry::open(Some(directory), false)
+                        .unwrap()
+                        .into_tasks(*session);
+                    barrier.wait();
+                    let Decision::Granted(permit) = peer.claim(task, config, "source").unwrap()
+                    else {
+                        panic!("expected admission")
+                    };
+                    permit.assigned_output_token_limit.unwrap()
+                })
+            })
+            .collect();
+        claims
+            .into_iter()
+            .map(|claim| claim.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(grants.iter().sum::<u32>(), 5000);
+    let reserved = registry.goals().budget(goal).unwrap();
+    assert_eq!(reserved.reserved_output_tokens, 5000);
+    assert_eq!(reserved.remaining_output_tokens, Some(0));
+    let mut first = Registry::open(Some(&directory), false)
+        .unwrap()
+        .into_tasks(sessions[0]);
+    let mut second = Registry::open(Some(&directory), false)
+        .unwrap()
+        .into_tasks(sessions[1]);
+    assert!(matches!(
+        first.claim(&plan.tasks[1], &config, "source").unwrap(),
+        Decision::Deferred(_)
+    ));
+    first.dispatch_inference("a", 1).unwrap();
+    first
+        .settle_inference("a", 1, &measured(50, 100), "completed")
+        .unwrap();
+    first
+        .transition("a", State::Applying, Update::default())
+        .unwrap();
+    let available = registry.goals().budget(goal).unwrap();
+    assert_eq!(
+        available.remaining_output_tokens,
+        Some(u64::from(grants[0]) - 100)
+    );
+    let Decision::Granted(permit) = first.claim(&plan.tasks[1], &config, "source").unwrap() else {
+        panic!("released reservation should admit another turn")
+    };
+    assert_eq!(permit.assigned_output_token_limit, Some(grants[0] - 100));
+    second.dispatch_inference("a", 1).unwrap();
+    second
+        .settle_inference("a", 1, &crate::provider::Usage::default(), "timeout")
+        .unwrap();
+    second
+        .transition("a", State::Failed, Update::default())
+        .unwrap();
+    assert!(matches!(
+        second.claim(&plan.tasks[1], &config, "source").unwrap(),
+        Decision::Denied("inference_accounting_unavailable")
+    ));
+    assert_eq!(second.load("b").unwrap().attempts, 0);
+    // A reservation that never reached dispatch is released on recovery.
+    first.reconcile_interrupted(true).unwrap();
+    let report = registry.goals().budget(goal).unwrap();
+    assert_eq!(report.reserved_output_tokens, 0);
+    assert_eq!(report.accounted_output_tokens, 100 + u64::from(grants[1]));
+    assert_eq!(report.usage.measured_turns, 1);
+    assert_eq!(report.usage.unavailable_turns, 1);
+    assert_eq!(report.usage.not_dispatched_turns, 1);
+    assert!(report.usage.total_tokens().is_none());
+}
+
+#[test]
+fn strict_unsupported_budgets_and_deadlines_deny_without_dispatch() {
+    use crate::config::inference::BudgetPolicy;
+    let fixture = tempfile::tempdir().unwrap();
+    let directory = fixture.path().join("state");
+    let session = Uuid::new_v4();
+    let mut store = Registry::open(Some(&directory), true)
+        .unwrap()
+        .into_tasks(session);
+    let config = Config::default();
+    let mut plan = inference_plan();
+    plan.tasks[0].inference_budget = Some(BudgetPolicy {
+        max_total_tokens: Some(1000),
+        ..Default::default()
+    });
+    plan.tasks[1].inference_budget = Some(BudgetPolicy {
+        deadline_unix_seconds: Some(0),
+        ..Default::default()
+    });
+    initialize_budget_session(&mut store, &plan, None, "codex");
+    configure_claim(&mut store, &config);
+    assert!(matches!(
+        store.claim(&plan.tasks[0], &config, "source").unwrap(),
+        Decision::Denied("inference_enforcement_unavailable")
+    ));
+    store.request_concurrency(&config, 0).unwrap();
+    assert!(
+        store
+            .check_inference_denial(&plan.tasks[1], &config)
+            .unwrap()
+    );
+    let report = store.report().unwrap();
+    assert_eq!(report.inference.attempts, 0);
+    assert!(
+        report
+            .tasks
+            .iter()
+            .all(|task| task.state == State::Failed && task.attempts == 0)
+    );
+    assert!(
+        journal::read(store.db(), session, 0, 100)
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "inference.budget"
+                && event
+                    .reason
+                    .as_ref()
+                    .is_some_and(|reason| reason.code == "inference_enforcement_unavailable"))
+    );
+}
+
+#[test]
+fn best_effort_total_budget_preserves_unknown_charges_and_repair_caps() {
+    use crate::config::inference::{BudgetMode, BudgetPolicy};
+    let fixture = tempfile::tempdir().unwrap();
+    let directory = fixture.path().join("state");
+    let session = Uuid::new_v4();
+    let mut store = Registry::open(Some(&directory), true)
+        .unwrap()
+        .into_tasks(session);
+    let mut config = Config::default();
+    config.agents.repair_enabled = true;
+    let mut plan = inference_plan();
+    plan.inference_budget = Some(BudgetPolicy {
+        mode: BudgetMode::BestEffort,
+        max_total_tokens: Some(1000),
+        max_repair_attempts: Some(0),
+        ..Default::default()
+    });
+    initialize_budget_session(&mut store, &plan, None, "codex");
+    configure_claim(&mut store, &config);
+    let id = session.to_string();
+    assert!(matches!(
+        inference::decide(store.db(), &id, "a", &config, true, 1, (0, 0)).unwrap(),
+        Decision::Denied("inference_repair_budget_exhausted")
+    ));
+    let Decision::Granted(first) = store.claim(&plan.tasks[0], &config, "source").unwrap() else {
+        panic!("first admission")
+    };
+    assert_eq!(first.reserved_total_tokens, Some(1000));
+    assert!(matches!(
+        store.claim(&plan.tasks[1], &config, "source").unwrap(),
+        Decision::Deferred(_)
+    ));
+    store.dispatch_inference("a", 1).unwrap();
+    store
+        .settle_inference("a", 1, &measured(200, 100), "completed")
+        .unwrap();
+    store
+        .transition("a", State::Applying, Update::default())
+        .unwrap();
+    let Decision::Granted(second) = store.claim(&plan.tasks[1], &config, "source").unwrap() else {
+        panic!("second admission")
+    };
+    assert_eq!(second.reserved_total_tokens, Some(700));
+    store.dispatch_inference("b", 1).unwrap();
+    store
+        .settle_inference("b", 1, &crate::provider::Usage::default(), "cancelled")
+        .unwrap();
+    store
+        .transition("b", State::Cancelled, Update::default())
+        .unwrap();
+    let view = store.report().unwrap().inference;
+    assert_eq!(view.accounted_total_tokens, 1000);
+    assert_eq!(view.remaining_total_tokens, Some(0));
+    assert_eq!(view.usage.measured_input_tokens, Some(200));
+    assert_eq!(view.usage.measured_output_tokens, Some(100));
+    assert_eq!(view.usage.total_tokens(), None);
+    assert_eq!(view.usage.unavailable_turns, 1);
+    assert!(
+        journal::read(store.db(), session, 0, 100)
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "inference.budget"
+                && event
+                    .reason
+                    .as_ref()
+                    .is_some_and(|reason| reason.code == "inference_token_budget_exhausted"))
+    );
 }

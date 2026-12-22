@@ -31,6 +31,7 @@ pub enum ErrorCode {
     InvalidPlan,
     ProviderUnavailable,
     ProviderFailed,
+    InferenceBudget,
     ScopeViolation,
     InvalidTransition,
     GateBlocked,

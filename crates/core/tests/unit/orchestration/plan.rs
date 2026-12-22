@@ -11,6 +11,7 @@ fn rejects_cycles_unknown_dependencies_and_unordered_overlap() {
         requires_source: vec![],
         scope: vec![scope.into()],
         priority: 50,
+        inference_budget: None,
     };
     let mut plan = Plan {
         validation: Validation {
@@ -19,6 +20,7 @@ fn rejects_cycles_unknown_dependencies_and_unordered_overlap() {
             test_script: "test.sh".into(),
         },
         protected_paths: vec![],
+        inference_budget: None,
         tasks: vec![
             task("a", "worker-01", "src"),
             task("b", "worker-02", "SRC/file.rs"),

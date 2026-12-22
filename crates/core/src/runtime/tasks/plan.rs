@@ -7,7 +7,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, ErrorCode, Result};
+use crate::{
+    config::inference::BudgetPolicy,
+    error::{Error, ErrorCode, Result},
+};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +19,8 @@ pub struct Plan {
     #[serde(default)]
     pub protected_paths: Vec<String>,
     pub tasks: Vec<Task>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_budget: Option<BudgetPolicy>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -40,6 +45,8 @@ pub struct Task {
     pub scope: Vec<String>,
     #[serde(default = "priority")]
     pub priority: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_budget: Option<BudgetPolicy>,
 }
 
 fn priority() -> u8 {
@@ -68,6 +75,18 @@ impl Plan {
     }
 
     fn check(&self) -> Result<()> {
+        if let Some(budget) = &self.inference_budget {
+            budget
+                .validate()
+                .map_err(|_| invalid("Invalid inference budget limits."))?;
+        }
+        for task in &self.tasks {
+            if let Some(budget) = &task.inference_budget {
+                budget
+                    .validate()
+                    .map_err(|_| invalid("Invalid inference budget limits."))?;
+            }
+        }
         if !(1..=32).contains(&self.tasks.len()) {
             return Err(invalid("A plan must contain between 1 and 32 tasks."));
         }

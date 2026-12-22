@@ -19,6 +19,7 @@ pub struct Attempt {
     pub intended_commit: Option<String>,
     pub result_commit: Option<String>,
     pub status: String,
+    pub inference: Option<super::inference::TurnAccounting>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]

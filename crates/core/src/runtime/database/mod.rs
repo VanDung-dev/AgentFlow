@@ -142,7 +142,7 @@ impl Registry {
             2 => migration
                 .execute_batch(include_str!("../orchestration/schema.sql"))
                 .map_err(sql_error)?,
-            3..=10 => {}
+            3..=11 => {}
             _ => {
                 return Err(registry_error(
                     "Unsupported or uninitialized execution registry schema.",
@@ -182,6 +182,11 @@ impl Registry {
         if version < 10 {
             migration
                 .execute_batch(include_str!("../tasks/concurrency.sql"))
+                .map_err(sql_error)?;
+        }
+        if version < 11 {
+            migration
+                .execute_batch(include_str!("../tasks/inference.sql"))
                 .map_err(sql_error)?;
         }
         if let Some(project) = crate::project_fs::read_binding(&directory)? {

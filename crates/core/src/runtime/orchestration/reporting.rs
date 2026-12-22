@@ -41,6 +41,7 @@ pub struct SessionReport {
     pub provider: Option<String>,
     pub provider_config_digest: Option<String>,
     pub concurrency: Option<super::ConcurrencyStatus>,
+    pub inference: Option<crate::runtime::tasks::inference::BudgetReport>,
     pub manifest: PathBuf,
     pub plan_available: bool,
     pub tasks: Vec<TaskReport>,
@@ -112,9 +113,11 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
     let mut patches = Vec::new();
     let goal_id = binding.as_ref().and_then(|binding| binding.goal_id.clone());
     let mut concurrency = None;
+    let mut inference = None;
     if binding.is_some() {
         let status = super::status(config, session)?;
         concurrency = status.concurrency;
+        inference = Some(status.inference);
         for task in status.tasks {
             let branch = ownership
                 .worktrees
@@ -239,6 +242,10 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
             limits.active_provider_turns, limits.effective_max_workers, limits.requested_max_workers, limits.configured_max_workers,
             limits.active_docker_workloads, limits.effective_docker_workloads, limits.configured_max_workloads, limits.reason).expect("string write");
     }
+    if let Some(budget) = &inference {
+        writeln!(markdown, "Inference: {:?} total tokens ({}); {} provider attempts, remaining accounted total {:?}, output {:?}.\n",
+            budget.usage.total_tokens(), budget.usage.availability(), budget.attempts, budget.remaining_total_tokens, budget.remaining_output_tokens).expect("string write");
+    }
     if let Some(origin) = &ownership.provenance {
         writeln!(
             markdown,
@@ -356,6 +363,7 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
         plan_digest: binding.as_ref().map(|binding| binding.plan_digest.clone()),
         provider: binding.as_ref().map(|binding| binding.provider.clone()),
         concurrency,
+        inference,
         provider_config_digest: binding.and_then(|binding| binding.provider_config_digest),
         manifest: ownership.manifest,
         plan_available: plan.is_some(),

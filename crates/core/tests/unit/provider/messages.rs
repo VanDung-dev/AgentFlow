@@ -41,7 +41,7 @@ esac
             model: "fixture".into(),
             service,
         };
-        let (url, payload) = adapter.proposal_request("text with \"quotes\" and newline\n");
+        let (url, payload) = adapter.proposal_request("text with \"quotes\" and newline\n", 4096);
         assert!(payload["tools"].is_null());
         assert!(!payload.to_string().contains("fixture-key"));
         let response = adapter
@@ -122,11 +122,13 @@ async fn transport_rejects_non_success_status_and_honors_cancellation() {
                 packet: b"{}",
                 policy: &config,
                 timeout: Duration::from_secs(config.agents.timeout_seconds),
+                output_token_limit: None,
                 lease: &lease,
             },
             cancel,
         )
         .await
+        .result
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Cancelled);
 }
@@ -144,4 +146,103 @@ fn source_and_key_boundaries_are_checked() {
     assert!(read_key(&link).is_err());
     fs::write(&path, "a".repeat(MAX_INPUT + 1)).unwrap();
     assert!(proposal_context(dir.path(), b"{}").is_err());
+}
+
+#[test]
+fn messages_usage_normalizes_cache_counts_and_inconsistent_values() {
+    let anthropic = json!({"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":8}});
+    let usage = Usage::normalize(Selection::Anthropic, &anthropic);
+    assert_eq!(usage.input_tokens, Some(60));
+    assert_eq!(usage.cached_input_tokens, Some(30));
+    assert_eq!(usage.total_tokens(), Some(68));
+    let ollama = json!({"done":true,"prompt_eval_count":30,"eval_count":9});
+    let usage = Usage::normalize(Selection::Ollama, &ollama);
+    assert_eq!(usage.total_tokens(), Some(39));
+    let partial = Usage::normalize(Selection::Ollama, &json!({"done":true,"eval_count":9}));
+    assert_eq!(partial.output_tokens, Some(9));
+    assert!(partial.total_tokens().is_none());
+    assert_eq!(
+        Usage::normalize(
+            Selection::Ollama,
+            &json!({"done":false,"prompt_eval_count":30,"eval_count":9})
+        ),
+        Usage::default()
+    );
+    assert_eq!(
+        Usage::normalize(
+            Selection::Ollama,
+            &json!({"done":true,"prompt_eval_count":-1,"eval_count":9})
+        ),
+        Usage::default()
+    );
+    assert_eq!(
+        Usage::normalize(
+            Selection::Anthropic,
+            &json!({"usage":{"output_tokens": "unknown"}})
+        ),
+        Usage::default()
+    );
+    for service in [
+        Service::Ollama { port: 11434 },
+        Service::Anthropic {
+            key_path: PathBuf::new(),
+        },
+    ] {
+        let adapter = Adapter {
+            curl: PathBuf::new(),
+            service,
+            model: "fixture".into(),
+        };
+        let (_, packet) = adapter.proposal_request("fixture", 37);
+        assert_eq!(
+            packet["max_tokens"]
+                .as_u64()
+                .or_else(|| packet["options"]["num_predict"].as_u64()),
+            Some(37)
+        );
+        assert_eq!(
+            adapter
+                .capabilities()
+                .inference
+                .maximum_request_output_tokens,
+            Some(4096)
+        );
+        assert!(
+            !adapter
+                .capabilities()
+                .inference
+                .enforceable_total_token_limit
+        );
+    }
+}
+
+#[tokio::test]
+async fn interrupted_transport_retains_explicit_unknown_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let curl = temp.path().join("curl-fixture");
+    fs::write(&curl, "#!/bin/sh\nexec /bin/sleep 2\n").unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let adapter = Adapter {
+        curl,
+        service: Service::Ollama { port: 11434 },
+        model: "fixture".into(),
+    };
+    let config = Config::default();
+    let lease = tempfile::tempfile().unwrap();
+    let (_send, cancel) = watch::channel(false);
+    let result = adapter
+        .execute(
+            Job {
+                view: temp.path(),
+                packet: b"{}",
+                policy: &config,
+                timeout: Duration::ZERO,
+                output_token_limit: Some(10),
+                lease: &lease,
+            },
+            cancel,
+        )
+        .await;
+    assert_eq!(result.result.unwrap_err().code, ErrorCode::Timeout);
+    assert_eq!(result.usage, Usage::default());
 }

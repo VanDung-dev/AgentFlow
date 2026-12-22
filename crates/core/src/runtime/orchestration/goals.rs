@@ -10,7 +10,7 @@ use crate::{
     evidence,
     project::Project,
     quality::{self, CandidateInspection},
-    runtime::database::Registry,
+    runtime::{database::Registry, tasks::inference::BudgetReport},
 };
 
 pub use super::goal_store::{BindingRequest, Definition, Goal, GoalSession};
@@ -47,6 +47,7 @@ pub struct Report {
     pub validation_attempts: u64,
     pub inference_tokens: Option<u64>,
     pub inference_usage_status: &'static str,
+    pub inference_budget: BudgetReport,
 }
 
 impl Report {
@@ -101,6 +102,13 @@ impl Report {
                 ));
             }
         }
+        summary.push_str(&format!(
+            "Inference: {:?} total tokens ({}), {} provider attempts, {} output tokens reserved.\n",
+            self.inference_tokens,
+            self.inference_usage_status,
+            self.provider_attempts,
+            self.inference_budget.reserved_output_tokens
+        ));
         for blocker in &self.blockers {
             summary.push_str(&format!("Pending: {blocker}\n"));
         }
@@ -113,6 +121,13 @@ pub fn create(config: &Config, definition: Definition<'_>) -> Result<Goal> {
     Registry::open(config.execution.state_dir.as_deref(), true)?
         .goals()
         .create(project.project_id, definition)
+}
+
+pub fn budget(config: &Config, selector: &str) -> Result<BudgetReport> {
+    let project = local_project(config)?;
+    let mut registry = Registry::open(config.execution.state_dir.as_deref(), false)?;
+    let goal = registry.goals().get(project.project_id, selector)?;
+    registry.goals().budget(goal.id)
 }
 
 pub async fn report(config: &Config, selector: &str) -> Result<Report> {
@@ -199,6 +214,7 @@ async fn collect(
             confirmed: goal.completed_at.is_some(),
         })
         .collect();
+    let inference_budget = registry.goals().budget(goal.id)?;
     let mut report = Report {
         schema_version: 1,
         goal,
@@ -206,10 +222,11 @@ async fn collect(
         blockers: Vec::new(),
         criteria,
         sessions: Vec::with_capacity(bindings.len()),
-        provider_attempts: 0,
+        provider_attempts: inference_budget.attempts,
         validation_attempts: 0,
-        inference_tokens: None,
-        inference_usage_status: "unavailable",
+        inference_tokens: inference_budget.usage.total_tokens(),
+        inference_usage_status: inference_budget.usage.availability(),
+        inference_budget,
     };
     if bindings.is_empty() {
         report
@@ -219,11 +236,6 @@ async fn collect(
     for binding in bindings {
         let session = collect_session(config, registry, binding, held).await?;
         if let Some(result) = &session.report {
-            report.provider_attempts += result
-                .tasks
-                .iter()
-                .map(|task| u64::from(task.task.attempts))
-                .sum::<u64>();
             report.validation_attempts += result
                 .tasks
                 .iter()

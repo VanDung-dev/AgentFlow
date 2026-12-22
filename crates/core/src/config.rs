@@ -1,4 +1,5 @@
 pub mod evidence;
+pub mod inference;
 pub mod provider;
 pub mod quality;
 

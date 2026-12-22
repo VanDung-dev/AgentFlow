@@ -26,7 +26,10 @@ use crate::{
     execution::{self, Phase, RunRequest},
     foundation::digest::sha256,
     provider::{self, Job, Provider, Selection, cancelled},
-    runtime::database::{self as registry, Registry},
+    runtime::{
+        database::{self as registry, Registry},
+        tasks::inference::{Decision, Permit},
+    },
     worktree::WorkspaceState,
 };
 
@@ -355,6 +358,10 @@ impl Controller<'_> {
                     }
                     if needs_provider(record.state) {
                         if available == 0 {
+                            if store.check_inference_denial(task, self.config)? {
+                                finalized = true;
+                                continue;
+                            }
                             store.defer(&task.id, "Provider admission deferred by the effective worker limit.", None)?;
                             deferred.insert(task.id.as_str());
                             continue;
@@ -463,6 +470,7 @@ impl Controller<'_> {
             }
             ErrorCode::ScopeViolation => Some("worker_scope_violation"),
             ErrorCode::GateBlocked => Some("repair_context_unavailable"),
+            ErrorCode::InferenceBudget => Some("inference_budget_unavailable"),
             ErrorCode::UnsafeResource => Some("unverified_resource"),
             ErrorCode::InvalidWorkspace
             | ErrorCode::InvalidConfig
@@ -560,50 +568,67 @@ impl Controller<'_> {
             } else {
                 None
             };
-            let packet = packet(self, task, &source, &dependencies, repair.as_ref())?;
             if *cancel.borrow() {
                 return Err(cancel_error());
             }
-            if !store.claim(task, self.config, &source.revision)? {
-                if store.load(&task.id)?.state.terminal() {
-                    return Ok(Progress::Advanced);
+            let permit = match store.claim(task, self.config, &source.revision)? {
+                Decision::Granted(permit) => permit,
+                Decision::Denied(_) => return Ok(Progress::Advanced),
+                Decision::Deferred(detail) => {
+                    store.defer(&task.id, detail, None)?;
+                    return Ok(Progress::Capacity);
                 }
-                store.defer(
-                    &task.id,
-                    "Provider admission deferred by the active worker limit.",
-                    None,
-                )?;
-                return Ok(Progress::Capacity);
-            }
-            let view = workspace::View::create(&source, self.config).await?;
-            let timeout = if let Some(repair) = &repair {
-                let remaining = repair
-                    .limits
-                    .deadline_unix_seconds
-                    .saturating_sub(crate::resources::now_ms() / 1000);
-                if remaining == 0 {
-                    return Err(Error::new(
-                        ErrorCode::GateBlocked,
-                        "Repair turn deadline elapsed before provider dispatch.",
-                    ));
-                }
-                Duration::from_secs(remaining.min(self.config.agents.timeout_seconds))
-            } else {
-                Duration::from_secs(self.config.agents.timeout_seconds)
             };
-            let proposal = self
+            let packet = packet(self, task, &source, &dependencies, repair.as_ref(), &permit)?;
+            let view = workspace::View::create(&source, self.config).await?;
+            let deadline = repair
+                .as_ref()
+                .map_or(permit.deadline_unix_seconds, |repair| {
+                    permit
+                        .deadline_unix_seconds
+                        .min(repair.limits.deadline_unix_seconds)
+                });
+            let remaining = deadline.saturating_sub(crate::resources::now_ms() / 1000);
+            if remaining == 0 {
+                return Err(Error::new(
+                    ErrorCode::InferenceBudget,
+                    "Inference deadline elapsed before provider dispatch.",
+                ));
+            }
+            if *cancel.borrow() || store.cancellation(&task.id)? {
+                return Err(cancel_error());
+            }
+            let attempt = record.attempts + 1;
+            store.dispatch_inference(&task.id, attempt)?;
+            let turn = self
                 .provider
                 .execute(
                     Job {
                         view: &view.root,
                         packet: &packet,
                         policy: self.config,
-                        timeout,
+                        timeout: Duration::from_secs(
+                            remaining.min(self.config.agents.timeout_seconds),
+                        ),
+                        output_token_limit: permit.assigned_output_token_limit,
                         lease: self.lease,
                     },
                     cancel.clone(),
                 )
-                .await?;
+                .await;
+            let outcome = match &turn.result {
+                Ok(_) => "completed",
+                Err(error) if error.code == ErrorCode::Cancelled => "cancelled",
+                Err(error) if error.code == ErrorCode::Timeout => "timeout",
+                Err(_) => "failed",
+            };
+            if store.settle_inference(&task.id, attempt, &turn.usage, outcome)? {
+                return Err(Error::new(
+                    ErrorCode::InferenceBudget,
+                    "Provider reported output beyond the assigned request limit.",
+                ));
+            }
+            let proposal = turn.result?;
             if *cancel.borrow() || store.cancellation(&task.id)? {
                 return Err(cancel_error());
             }
@@ -922,6 +947,7 @@ fn packet(
     source: &crate::worktree::Source,
     deps: &BTreeMap<String, TaskStatus>,
     repair: Option<&repair::Packet>,
+    permit: &Permit,
 ) -> Result<Vec<u8>> {
     let dependencies: BTreeMap<_, _> = task
         .depends_on
@@ -930,7 +956,7 @@ fn packet(
         .collect();
     if controller.config.providers.selected != Selection::Codex {
         let mut packet = serde_json::json!({
-            "task": task, "worker_revision": source.revision, "dependency_commits": dependencies,
+            "task": task, "worker_revision": source.revision, "dependency_commits": dependencies, "inference":permit,
         });
         if let Some(repair) = repair {
             packet["repair"] = serde_json::to_value(repair)
@@ -956,7 +982,7 @@ fn packet(
         "assigned_worktree": source.workspace, "dependency_commits": dependencies,
         "validation": controller.plan.validation, "limits": controller.config.execution,
         "provider_process_cpu_seconds": controller.config.agents.process_cpu_seconds,
-        "provider_timeout_seconds": controller.config.agents.timeout_seconds,
+        "provider_timeout_seconds": controller.config.agents.timeout_seconds, "inference":permit,
     });
     if let Some(repair) = repair {
         packet["repair"] = serde_json::to_value(repair)

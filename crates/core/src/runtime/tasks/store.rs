@@ -14,6 +14,7 @@ use crate::{
 use super::{
     attempt_store,
     concurrency::{self, ConcurrencyStatus},
+    inference::{self, BudgetReport, Decision, Scope},
     plan::{Plan, Task},
     repair_model::{Attempt, Limits, Request},
 };
@@ -114,6 +115,7 @@ pub struct TaskStatus {
     pub detail: Option<String>,
     pub provider_attempts: Vec<Attempt>,
     pub repair_request: Option<Request>,
+    pub inference: BudgetReport,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +124,7 @@ pub struct SessionStatus {
     pub session_id: Uuid,
     pub goal_id: Option<String>,
     pub concurrency: Option<ConcurrencyStatus>,
+    pub inference: BudgetReport,
     pub tasks: Vec<TaskStatus>,
 }
 
@@ -197,8 +200,8 @@ impl Store {
             .ok_or_else(|| registry("Invalid orchestration manifest path."))?;
         let session = self.session.to_string();
         let tx = self.write()?;
-        let created=tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider,provider_config_digest) VALUES (?1,?2,?3,?4,?5)",
-            params![session, manifest, digest, provider, provider_config_digest]).map_err(sql)?;
+        let created=tx.execute("INSERT OR IGNORE INTO orchestration_sessions(id,manifest,plan_digest,provider,provider_config_digest,inference_budget) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![session, manifest, digest, provider, provider_config_digest,inference::encode_policy(plan.inference_budget.as_ref())?]).map_err(sql)?;
         let known: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM orchestration_sessions WHERE id=?1 AND manifest=?2 AND plan_digest=?3 AND provider=?4 AND (provider_config_digest IS NULL OR provider_config_digest=?5))",
             params![session, manifest, digest, provider, provider_config_digest], |row| row.get(0),
@@ -214,8 +217,8 @@ impl Store {
         }
         for task in &plan.tasks {
             tx.execute(
-                "INSERT OR IGNORE INTO orchestration_tasks(session,id,worker,state,priority) VALUES (?1,?2,?3,'created',?4)",
-                params![session, task.id, task.worker, task.priority],
+                "INSERT OR IGNORE INTO orchestration_tasks(session,id,worker,state,priority,inference_budget) VALUES (?1,?2,?3,'created',?4,?5)",
+                params![session, task.id, task.worker, task.priority,inference::encode_policy(task.inference_budget.as_ref())?],
             ).map_err(sql)?;
         }
         if let Some((project, request)) = goal {
@@ -280,6 +283,7 @@ impl Store {
             session_id: session,
             goal_id,
             concurrency: concurrency::status(db, &session.to_string(), crate::resources::now_ms())?,
+            inference: inference::report(db, Scope::Session(&session.to_string()))?,
             tasks,
         })
     }
@@ -403,13 +407,15 @@ impl Store {
         tx.commit().map_err(sql)
     }
 
-    pub fn claim(&mut self, task: &Task, config: &Config, source: &str) -> Result<bool> {
+    pub fn claim(&mut self, task: &Task, config: &Config, source: &str) -> Result<Decision> {
         let session = self.session.to_string();
         let tx = self.write()?;
         let before = current(&tx, &session, &task.id)?;
         if !matches!(before.state, State::Queued | State::AwaitingRepair) || before.cancel_requested
         {
-            return Ok(false);
+            return Ok(Decision::Deferred(
+                "Provider admission deferred by task state.",
+            ));
         }
         let repair = if before.state == State::AwaitingRepair {
             Some(
@@ -446,13 +452,35 @@ impl Store {
                 },
             )?;
             tx.commit().map_err(sql)?;
-            return Ok(false);
+            return Ok(Decision::Denied(code));
         }
         let admission = concurrency::publish(&tx, &session, crate::resources::now_ms())?;
         if admission.available() == 0 {
             tx.commit().map_err(sql)?;
-            return Ok(false);
+            return Ok(Decision::Deferred(
+                "Provider admission deferred by the active worker limit.",
+            ));
         }
+        let permit = match inference::decide(
+            &tx,
+            &session,
+            &task.id,
+            config,
+            repair.is_some(),
+            crate::resources::now_ms() / 1000,
+            (before.attempts, before.validation_attempts),
+        )? {
+            Decision::Granted(permit) => permit,
+            Decision::Deferred(detail) => {
+                tx.commit().map_err(sql)?;
+                return Ok(Decision::Deferred(detail));
+            }
+            Decision::Denied(code) => {
+                deny_inference(&tx, &session, &before, code)?;
+                tx.commit().map_err(sql)?;
+                return Ok(Decision::Denied(code));
+            }
+        };
         change(
             &tx,
             &session,
@@ -474,6 +502,7 @@ impl Store {
                 .as_ref()
                 .map(|request| request.validation_run.as_str()),
         )?;
+        inference::reserve(&tx, &session, &task.id, before.attempts + 1, &permit)?;
         tx.execute(
             "UPDATE orchestration_tasks SET agent_limit=?3 WHERE session=?1 AND id=?2",
             params![session, task.id, config.agents.max_workers],
@@ -481,7 +510,57 @@ impl Store {
         .map_err(sql)?;
         concurrency::publish_all(&tx, crate::resources::now_ms())?;
         tx.commit().map_err(sql)?;
-        Ok(true)
+        Ok(Decision::Granted(permit))
+    }
+
+    /// A deadline or permanently exhausted budget must still be actionable
+    /// when the operator has paused admissions or the host is throttled.
+    pub(crate) fn check_inference_denial(&mut self, task: &Task, config: &Config) -> Result<bool> {
+        let session = self.session.to_string();
+        let tx = self.write()?;
+        let before = current(&tx, &session, &task.id)?;
+        if !matches!(before.state, State::Queued | State::AwaitingRepair) || before.cancel_requested
+        {
+            return Ok(false);
+        }
+        let decision = inference::decide(
+            &tx,
+            &session,
+            &task.id,
+            config,
+            before.state == State::AwaitingRepair,
+            crate::resources::now_ms() / 1000,
+            (before.attempts, before.validation_attempts),
+        )?;
+        let denied = if let Decision::Denied(code) = decision {
+            deny_inference(&tx, &session, &before, code)?;
+            true
+        } else {
+            false
+        };
+        tx.commit().map_err(sql)?;
+        Ok(denied)
+    }
+
+    pub(crate) fn dispatch_inference(&mut self, task: &str, attempt: u32) -> Result<()> {
+        let session = self.session.to_string();
+        let tx = self.write()?;
+        inference::dispatch(&tx, &session, task, attempt)?;
+        tx.commit().map_err(sql)
+    }
+
+    pub(crate) fn settle_inference(
+        &mut self,
+        task: &str,
+        attempt: u32,
+        usage: &crate::provider::Usage,
+        outcome: &str,
+    ) -> Result<bool> {
+        let session = self.session.to_string();
+        let tx = self.write()?;
+        let violated = inference::settle(&tx, &session, task, attempt, usage, outcome)?;
+        tx.commit().map_err(sql)?;
+        Ok(violated)
     }
 
     pub(crate) fn repair_limits(&mut self, task: &str, config: &Config) -> Result<Limits> {
@@ -719,13 +798,36 @@ fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskStatus> {
         detail: row.get(10)?,
         provider_attempts: Vec::new(),
         repair_request: None,
+        inference: BudgetReport::default(),
     })
 }
 
 fn attach_attempts(db: &Connection, session: &str, task: &mut TaskStatus) -> Result<()> {
     task.provider_attempts = attempt_store::history(db, session, &task.id)?;
     task.repair_request = attempt_store::latest_request(db, session, &task.id)?;
+    task.inference = inference::report(db, Scope::Task(session, &task.id))?;
     Ok(())
+}
+
+fn deny_inference(
+    db: &Connection,
+    session: &str,
+    task: &TaskStatus,
+    code: &'static str,
+) -> Result<()> {
+    inference::denied(db, session, &task.id, code)?;
+    change(
+        db,
+        session,
+        &task.id,
+        task.state,
+        State::Failed,
+        &Update {
+            detail: Some("Inference admission blocked by the configured budget or deadline."),
+            action_required: Some(code),
+            ..Default::default()
+        },
+    )
 }
 
 fn change(
@@ -797,6 +899,14 @@ fn change(
         json!({"previous":previous,"state":next,"attempts":after.attempts,"validation_attempts":after.validation_attempts,"cancel_requested":after.cancel_requested,"detail":after.detail,"source_revision":after.source_commit,"result_revision":after.result_commit,"validation_run":after.validation_run,"report":{"session_id":session}}),
     )?;
     if previous == State::Running {
+        inference::settle(
+            db,
+            session,
+            task,
+            after.attempts,
+            &crate::provider::Usage::default(),
+            attempt_status.unwrap_or("interrupted"),
+        )?;
         concurrency::publish_all(db, crate::resources::now_ms())?;
     }
     if let Some(code) = detail.action_required {

@@ -27,8 +27,8 @@ use crate::{
 };
 
 use super::{
-    Capabilities, EDITS_SCHEMA, Job, Output, Provider, cancelled, decode_edits,
-    retain_lease_for_exec,
+    Capabilities, EDITS_SCHEMA, Job, Output, Provider, Selection, TurnOutcome, Usage,
+    UsageCapabilities, cancelled, decode_edits, retain_lease_for_exec,
 };
 
 pub struct Codex {
@@ -141,6 +141,7 @@ impl Codex {
             command_network_policy: "disabled_in_permission_profile",
             filesystem_policy: "read_only_source_view_and_platform_minimum",
             credential_policy: "explicit_private_auth_file_with_empty_shell_environment",
+            inference: UsageCapabilities::for_selection(Selection::Codex),
         }
     }
 
@@ -212,7 +213,12 @@ impl Codex {
         command
     }
 
-    async fn run(&self, job: Job<'_>, cancel: watch::Receiver<bool>) -> Result<Output> {
+    async fn run(
+        &self,
+        job: Job<'_>,
+        cancel: watch::Receiver<bool>,
+        usage: &mut Usage,
+    ) -> Result<Output> {
         let authority = job.policy.providers.codex_auth_file.as_deref()
             .ok_or_else(|| unavailable("Set providers.codex_auth_file to an explicitly authorized private Codex auth.json."))?;
         if *cancel.borrow() {
@@ -310,9 +316,12 @@ impl Codex {
                 terminate(&mut child, pid).await;
                 guard.armed = child.id().is_some();
             }
+            if bytes.len() <= 4 * 1024 * 1024 {
+                let _ = parse_events(&bytes, usage);
+            }
             return Err(error);
         }
-        parse_events(&bytes)
+        parse_events(&bytes, usage)
     }
 }
 
@@ -338,8 +347,12 @@ impl Provider for Codex {
         &'a self,
         job: Job<'a>,
         cancel: watch::Receiver<bool>,
-    ) -> Pin<Box<dyn Future<Output = Result<Output>> + 'a>> {
-        Box::pin(self.run(job, cancel))
+    ) -> Pin<Box<dyn Future<Output = TurnOutcome> + 'a>> {
+        Box::pin(async move {
+            let mut usage = Usage::default();
+            let result = self.run(job, cancel, &mut usage).await;
+            TurnOutcome { result, usage }
+        })
     }
 }
 
@@ -427,13 +440,14 @@ fn private_write(path: &Path, data: &[u8]) -> Result<()> {
         .map_err(|_| unavailable("Could not write private Codex state."))
 }
 
-fn parse_events(bytes: &[u8]) -> Result<Output> {
+fn parse_events(bytes: &[u8], usage: &mut Usage) -> Result<Output> {
     let input =
         std::str::from_utf8(bytes).map_err(|_| provider_failed("Codex events are not UTF-8."))?;
     let mut thread = None;
     let mut active = false;
     let mut complete = false;
     let mut final_edit = None;
+    let mut completed_usage = Usage::default();
     for line in input.lines().filter(|line| !line.is_empty()) {
         let event: serde_json::Value =
             serde_json::from_str(line).map_err(|_| provider_failed("Invalid Codex JSON event."))?;
@@ -452,6 +466,7 @@ fn parse_events(bytes: &[u8]) -> Result<Output> {
             Some("turn.completed") if active => {
                 active = false;
                 complete = true;
+                completed_usage = Usage::normalize(Selection::Codex, &event["usage"]);
             }
             Some(
                 "turn.failed" | "error" | "thread.started" | "turn.started" | "turn.completed",
@@ -463,6 +478,9 @@ fn parse_events(bytes: &[u8]) -> Result<Output> {
             }
             _ => {}
         }
+    }
+    if complete {
+        *usage = completed_usage;
     }
     let (Some(thread), Some(text)) = (thread, final_edit) else {
         return Err(provider_failed("Codex did not return structured edits."));
