@@ -54,6 +54,7 @@ impl Default for RecoveryPolicy {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentPolicy {
     pub max_workers: u32,
+    pub adaptive_concurrency: bool,
     pub max_attempts: u32,
     pub max_validation_attempts: Option<u32>,
     pub repair_enabled: bool,
@@ -66,6 +67,7 @@ impl Default for AgentPolicy {
     fn default() -> Self {
         Self {
             max_workers: 2,
+            adaptive_concurrency: true,
             max_attempts: 2,
             max_validation_attempts: None,
             repair_enabled: false,

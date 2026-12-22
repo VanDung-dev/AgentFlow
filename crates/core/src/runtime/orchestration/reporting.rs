@@ -40,6 +40,7 @@ pub struct SessionReport {
     pub plan_digest: Option<String>,
     pub provider: Option<String>,
     pub provider_config_digest: Option<String>,
+    pub concurrency: Option<super::ConcurrencyStatus>,
     pub manifest: PathBuf,
     pub plan_available: bool,
     pub tasks: Vec<TaskReport>,
@@ -110,8 +111,11 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
     let mut tasks = Vec::new();
     let mut patches = Vec::new();
     let goal_id = binding.as_ref().and_then(|binding| binding.goal_id.clone());
+    let mut concurrency = None;
     if binding.is_some() {
-        for task in super::status(config, session)?.tasks {
+        let status = super::status(config, session)?;
+        concurrency = status.concurrency;
+        for task in status.tasks {
             let branch = ownership
                 .worktrees
                 .iter()
@@ -230,6 +234,11 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
     if let Some(goal) = &goal_id {
         writeln!(markdown, "Goal `{goal}`\n").expect("string write");
     }
+    if let Some(limits) = &concurrency {
+        writeln!(markdown, "Provider turns: {} active, {} effective, {} requested, {} configured. Docker workloads: {} active, {} effective, {} configured. Admission: {}.\n",
+            limits.active_provider_turns, limits.effective_max_workers, limits.requested_max_workers, limits.configured_max_workers,
+            limits.active_docker_workloads, limits.effective_docker_workloads, limits.configured_max_workloads, limits.reason).expect("string write");
+    }
     if let Some(origin) = &ownership.provenance {
         writeln!(
             markdown,
@@ -346,6 +355,7 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
         provenance: ownership.provenance,
         plan_digest: binding.as_ref().map(|binding| binding.plan_digest.clone()),
         provider: binding.as_ref().map(|binding| binding.provider.clone()),
+        concurrency,
         provider_config_digest: binding.and_then(|binding| binding.provider_config_digest),
         manifest: ownership.manifest,
         plan_available: plan.is_some(),

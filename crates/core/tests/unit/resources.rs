@@ -160,3 +160,47 @@ fn admission_uses_engine_host_disk_and_existing_reservations() {
     assert_eq!(docker_bytes("2 MiB"), Some(2 * MIB));
     assert_eq!(docker_bytes("unknown"), None);
 }
+
+#[test]
+fn provider_recovery_ramps_independently_of_docker_capacity() {
+    let mut config = Config::default();
+    config.agents.max_workers = 4;
+    config.resources.max_workloads = 1;
+    let ceiling = |report: &Report| {
+        report.provider_ceiling(
+            config.agents.max_workers,
+            config.agents.adaptive_concurrency,
+            config.resources.cooldown_seconds * 1000,
+        )
+    };
+    let mut report = Report::evaluate(healthy(0), None, &config);
+    assert_eq!(ceiling(&report), 4);
+    assert_eq!(report.capacity.workloads, 1);
+    for (at, cpu, state) in [
+        (3_000, 85.0, State::Pressure),
+        (6_000, 92.0, State::Throttled),
+        (9_000, 99.0, State::Critical),
+    ] {
+        let mut sample = healthy(at);
+        sample.host_cpu_used_percent = Some(cpu);
+        report = Report::evaluate(sample, Some(&report), &config);
+        assert_eq!(report.state, state);
+        assert_eq!(ceiling(&report), 0);
+        assert_eq!(report.capacity.workloads, 0);
+    }
+    for at in [12_000, 15_000, 18_000, 21_000, 24_000] {
+        report = Report::evaluate(healthy(at), Some(&report), &config);
+    }
+    assert_eq!(report.state, State::Recovery);
+    assert_eq!(ceiling(&report), 1);
+    for at in [27_000, 30_000] {
+        report = Report::evaluate(healthy(at), Some(&report), &config);
+    }
+    assert_eq!(ceiling(&report), 2);
+    assert_eq!(report.capacity.workloads, 1);
+    for at in [33_000, 36_000] {
+        report = Report::evaluate(healthy(at), Some(&report), &config);
+    }
+    assert_eq!(report.state, State::Normal);
+    assert_eq!(ceiling(&report), 4);
+}

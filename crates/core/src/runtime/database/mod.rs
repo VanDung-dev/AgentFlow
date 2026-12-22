@@ -22,6 +22,7 @@ use crate::{
 use super::{
     event_journal::{self as journal, Kind, Severity, Subject},
     run_record::{Evidence, RunIdentity},
+    tasks::concurrency,
 };
 use crate::worktree::Source;
 
@@ -141,7 +142,7 @@ impl Registry {
             2 => migration
                 .execute_batch(include_str!("../orchestration/schema.sql"))
                 .map_err(sql_error)?,
-            3..=9 => {}
+            3..=10 => {}
             _ => {
                 return Err(registry_error(
                     "Unsupported or uninitialized execution registry schema.",
@@ -176,6 +177,11 @@ impl Registry {
         if version < 9 {
             migration
                 .execute_batch(include_str!("../orchestration/repair.sql"))
+                .map_err(sql_error)?;
+        }
+        if version < 10 {
+            migration
+                .execute_batch(include_str!("../tasks/concurrency.sql"))
                 .map_err(sql_error)?;
         }
         if let Some(project) = crate::project_fs::read_binding(&directory)? {
@@ -247,33 +253,6 @@ impl Registry {
     }
     pub(crate) fn event_terminal_outcome(&self, session: Uuid) -> Result<Option<u8>> {
         journal::terminal_outcome(&self.db, session)
-    }
-
-    pub(crate) fn provider_admission_allowed(&self, config: &Config) -> Result<bool> {
-        let (reserved, _) = totals(&self.db)?;
-        let mut stmt = self
-            .db
-            .prepare("SELECT current_json FROM resource_status")
-            .map_err(sql_error)?;
-        let reports = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(sql_error)?;
-        let at = crate::resources::now_ms();
-        for report in reports {
-            let report: Report =
-                serde_json::from_str(&report.map_err(sql_error)?).map_err(json_error)?;
-            if (reserved.workloads > 0
-                || at.saturating_sub(report.sample.measured_at_ms)
-                    <= config.resources.monitor_interval_seconds * 3000)
-                && !matches!(
-                    report.state,
-                    crate::resources::State::Normal | crate::resources::State::Recovery
-                )
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     pub(crate) fn open_tasks(config: &Config, session: Uuid) -> Result<super::tasks::store::Store> {
@@ -491,8 +470,24 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        active_policy(&tx, config)?;
+        let policy = active_policy(&tx, config)?;
         let previous = current_report(&tx, engine)?;
+        let previous_policy: Option<String> = tx
+            .query_row(
+                "SELECT policy FROM resource_status WHERE engine=?1",
+                [engine],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let same_policy = previous_policy.as_deref() == Some(policy.as_str());
+        if same_policy
+            && let Some(old) = &previous
+            && old.sample.measured_at_ms > sample.measured_at_ms
+        {
+            return Ok(old.clone());
+        }
+        let previous = previous.filter(|_| same_policy);
         let mut sample = sample;
         if let Some(old) = previous.as_ref().map(|report| &report.sample) {
             if old.engine_load_sampled_at_ms > sample.engine_load_sampled_at_ms {
@@ -516,11 +511,20 @@ impl Registry {
                 || old.pressure.storage != report.pressure.storage
                 || old.pressure.telemetry != report.pressure.telemetry
                 || old.capacity.workloads != report.capacity.workloads
+                || old.provider_ceiling(
+                    config.agents.max_workers,
+                    config.agents.adaptive_concurrency,
+                    config.resources.cooldown_seconds * 1000,
+                ) != report.provider_ceiling(
+                    config.agents.max_workers,
+                    config.agents.adaptive_concurrency,
+                    config.resources.cooldown_seconds * 1000,
+                )
         });
         let json = serde_json::to_string(&report).map_err(json_error)?;
         tx.execute(
-            "INSERT INTO resource_status VALUES (?1,?2,?2,?3)
-             ON CONFLICT(engine) DO UPDATE SET current_json=excluded.current_json,
+            "INSERT INTO resource_status(engine,current_json,published_json,published_at_ms,policy) VALUES (?1,?2,?2,?3,?6)
+             ON CONFLICT(engine) DO UPDATE SET current_json=excluded.current_json, policy=excluded.policy,
                published_json=CASE WHEN excluded.published_at_ms>=published_at_ms+?4 OR ?5
                                    THEN excluded.current_json ELSE published_json END,
                published_at_ms=CASE WHEN excluded.published_at_ms>=published_at_ms+?4 OR ?5
@@ -530,7 +534,8 @@ impl Registry {
                 json,
                 sql_i64(report.sample.measured_at_ms)?,
                 sql_i64(config.resources.report_interval_seconds * 1000)?,
-                changed
+                changed,
+                policy
             ],
         )
         .map_err(sql_error)?;
@@ -548,7 +553,7 @@ impl Registry {
                 severity,
                 Subject::default(),
                 Some("resource_admission_changed"),
-                json!({"engine":engine,"state":report.state,"previous_state":previous.as_ref().map(|old|old.state),"pressure":report.pressure,"observed_at_ms":report.sample.measured_at_ms,"sample_age_ms":crate::resources::now_ms().saturating_sub(report.sample.measured_at_ms),"capacity":report.capacity,"configured_max_workers":config.agents.max_workers,"provider_pressure_ceiling":if matches!(report.state,crate::resources::State::Normal|crate::resources::State::Recovery){config.agents.max_workers}else{0},"configured_max_workloads":config.resources.max_workloads,"effective_docker_workloads":report.capacity.workloads}),
+                json!({"engine":engine,"state":report.state,"previous_state":previous.as_ref().map(|old|old.state),"pressure":report.pressure,"observed_at_ms":report.sample.measured_at_ms,"sample_age_ms":crate::resources::now_ms().saturating_sub(report.sample.measured_at_ms),"capacity":report.capacity,"configured_max_workers":config.agents.max_workers,"provider_pressure_ceiling":report.provider_ceiling(config.agents.max_workers,config.agents.adaptive_concurrency,config.resources.cooldown_seconds * 1000),"configured_max_workloads":config.resources.max_workloads,"effective_docker_workloads":report.capacity.workloads}),
             )?;
         }
         if report.pressure.level() == Level::Critical {
@@ -572,10 +577,11 @@ impl Registry {
                     Kind::ResourceProtection,
                     Severity::Critical,
                     Some("critical_pressure_cancellation"),
-                    json!({"resource":axis,"severity":"critical","sample_age_ms":crate::resources::now_ms().saturating_sub(report.sample.measured_at_ms),"capacity":report.capacity,"action":"cancel"}),
+                    json!({"resource":axis,"severity":"critical","sample_age_ms":crate::resources::now_ms().saturating_sub(report.sample.measured_at_ms),"capacity":report.capacity,"configured_max_workers":config.agents.max_workers,"provider_pressure_ceiling":report.provider_ceiling(config.agents.max_workers,config.agents.adaptive_concurrency,config.resources.cooldown_seconds*1000),"configured_max_workloads":config.resources.max_workloads,"effective_docker_workloads":report.capacity.workloads,"action":"cancel"}),
                 )?;
             }
         }
+        concurrency::observed(&tx, &policy, crate::resources::now_ms())?;
         tx.commit().map_err(sql_error)?;
         Ok(report)
     }
@@ -729,6 +735,7 @@ impl Registry {
             reserved,
             unknown_reservations: unknown,
             engines,
+            concurrency: concurrency::active_sessions(&self.db, crate::resources::now_ms())?,
         })
     }
 
@@ -932,10 +939,9 @@ fn totals(db: &Connection) -> Result<(Budget, u32)> {
 }
 
 fn active_policy(db: &Connection, config: &Config) -> Result<String> {
-    let policy =
-        serde_json::to_string(&(&config.resources, &config.storage)).map_err(json_error)?;
+    let policy = concurrency::resource_policy(config)?;
     let different: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM reservations WHERE released_at IS NULL AND unknown=0 AND policy!=?1)",
+        "SELECT EXISTS(SELECT 1 FROM reservations WHERE released_at IS NULL AND unknown=0 AND policy!=?1) OR EXISTS(SELECT 1 FROM orchestration_tasks t JOIN session_concurrency c ON c.session=t.session WHERE t.state='running' AND c.resource_policy!=?1)",
         [&policy], |row| row.get(0),
     ).map_err(sql_error)?;
     if different {

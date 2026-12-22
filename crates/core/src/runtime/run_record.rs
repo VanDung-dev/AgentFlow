@@ -166,6 +166,7 @@ pub struct ResourceStatus {
     pub reserved: Budget,
     pub unknown_reservations: u32,
     pub engines: Vec<EngineStatus>,
+    pub concurrency: Vec<crate::runtime::tasks::concurrency::ConcurrencyStatus>,
 }
 
 #[derive(Debug, Serialize)]

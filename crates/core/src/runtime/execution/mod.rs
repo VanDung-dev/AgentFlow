@@ -45,10 +45,6 @@ pub fn status(config: &Config) -> Result<ResourceStatus> {
     Registry::open(config.execution.state_dir.as_deref(), false)?.status()
 }
 
-pub(crate) fn provider_admission_allowed(config: &Config) -> Result<bool> {
-    Registry::open(config.execution.state_dir.as_deref(), false)?.provider_admission_allowed(config)
-}
-
 pub(crate) async fn check_environment(config: &Config, base_image: &str) -> Result<()> {
     let docker = Docker::connect(config).await?;
     docker.validate_limits(&config.execution)?;

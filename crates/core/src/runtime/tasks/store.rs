@@ -13,6 +13,7 @@ use crate::{
 
 use super::{
     attempt_store,
+    concurrency::{self, ConcurrencyStatus},
     plan::{Plan, Task},
     repair_model::{Attempt, Limits, Request},
 };
@@ -120,6 +121,7 @@ pub struct SessionStatus {
     pub schema_version: u32,
     pub session_id: Uuid,
     pub goal_id: Option<String>,
+    pub concurrency: Option<ConcurrencyStatus>,
     pub tasks: Vec<TaskStatus>,
 }
 
@@ -277,6 +279,7 @@ impl Store {
             schema_version: 1,
             session_id: session,
             goal_id,
+            concurrency: concurrency::status(db, &session.to_string(), crate::resources::now_ms())?,
             tasks,
         })
     }
@@ -366,6 +369,40 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn configure_concurrency(&mut self, config: &Config) -> Result<()> {
+        let session = self.session.to_string();
+        let tx = self.write()?;
+        concurrency::configure(&tx, &session, config, crate::resources::now_ms())?;
+        tx.commit().map_err(sql)
+    }
+
+    pub(crate) fn request_concurrency(
+        &mut self,
+        config: &Config,
+        ceiling: u32,
+    ) -> Result<ConcurrencyStatus> {
+        let session = self.session.to_string();
+        let tx = self.write()?;
+        let status =
+            concurrency::request(&tx, &session, config, ceiling, crate::resources::now_ms())?;
+        tx.commit().map_err(sql)?;
+        Ok(status)
+    }
+
+    pub(crate) fn refresh_concurrency(&mut self) -> Result<()> {
+        let session = self.session.to_string();
+        let tx = self.write()?;
+        concurrency::publish(&tx, &session, crate::resources::now_ms())?;
+        tx.commit().map_err(sql)
+    }
+
+    pub(crate) fn observation_failed(&mut self) -> Result<()> {
+        let session = self.session.to_string();
+        let tx = self.write()?;
+        concurrency::observation_failed(&tx, &session, crate::resources::now_ms())?;
+        tx.commit().map_err(sql)
+    }
+
     pub fn claim(&mut self, task: &Task, config: &Config, source: &str) -> Result<bool> {
         let session = self.session.to_string();
         let tx = self.write()?;
@@ -411,11 +448,9 @@ impl Store {
             tx.commit().map_err(sql)?;
             return Ok(false);
         }
-        let (active, limit): (u32, u32) = tx.query_row(
-            "SELECT count(*),coalesce(min(agent_limit),?1) FROM orchestration_tasks WHERE state='running'",
-            [config.agents.max_workers], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(sql)?;
-        if active >= limit.min(config.agents.max_workers) {
+        let admission = concurrency::publish(&tx, &session, crate::resources::now_ms())?;
+        if admission.available() == 0 {
+            tx.commit().map_err(sql)?;
             return Ok(false);
         }
         change(
@@ -444,6 +479,7 @@ impl Store {
             params![session, task.id, config.agents.max_workers],
         )
         .map_err(sql)?;
+        concurrency::publish_all(&tx, crate::resources::now_ms())?;
         tx.commit().map_err(sql)?;
         Ok(true)
     }
@@ -760,6 +796,9 @@ fn change(
         }),
         json!({"previous":previous,"state":next,"attempts":after.attempts,"validation_attempts":after.validation_attempts,"cancel_requested":after.cancel_requested,"detail":after.detail,"source_revision":after.source_commit,"result_revision":after.result_commit,"validation_run":after.validation_run,"report":{"session_id":session}}),
     )?;
+    if previous == State::Running {
+        concurrency::publish_all(db, crate::resources::now_ms())?;
+    }
     if let Some(code) = detail.action_required {
         journal::emit(
             db,

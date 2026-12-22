@@ -1,5 +1,17 @@
 use super::*;
 use crate::runtime::database::Registry;
+fn configure_claim(store: &mut Store, config: &Config) {
+    let now = crate::resources::now_ms();
+    let report =
+        crate::resources::Report::evaluate(crate::resources::tests::healthy(now), None, config);
+    let raw = serde_json::to_string(&report).unwrap();
+    store.db().execute(
+        "INSERT INTO resource_status(engine,current_json,published_json,published_at_ms,policy) VALUES('fixture',?1,?1,?2,?3)",
+        params![raw, now as i64, concurrency::resource_policy(config).unwrap()],
+    ).unwrap();
+    store.configure_concurrency(config).unwrap();
+}
+
 #[test]
 fn lifecycle_rejects_bypassing_validation_and_reopening_terminal_tasks() {
     assert!(State::Created.permits(State::Queued));
@@ -38,6 +50,7 @@ fn repair_request_and_commit_intent_have_atomic_history() {
     store
         .transition("task", State::Queued, Update::default())
         .unwrap();
+    configure_claim(&mut store, &config);
     assert!(store.claim(&plan.tasks[0], &config, "base").unwrap());
     store
         .transition(
@@ -236,6 +249,7 @@ fn task_events_commit_with_state_and_replay_across_registry_reopen() {
     store
         .action_required("task", "source_prerequisite_missing", "missing commit")
         .unwrap();
+    configure_claim(&mut store, &Config::default());
     assert!(
         store
             .claim(&plan.tasks[0], &Config::default(), "source")
@@ -344,6 +358,7 @@ fn interrupted_coordinator_state_and_recovery_event_share_transaction() {
     store
         .transition("task", State::Queued, Update::default())
         .unwrap();
+    configure_claim(&mut store, &Config::default());
     assert!(
         store
             .claim(&plan.tasks[0], &Config::default(), "source")
@@ -375,4 +390,229 @@ fn interrupted_coordinator_state_and_recovery_event_share_transaction() {
             .count(),
         1
     );
+}
+
+#[test]
+fn provider_ceiling_is_transactional_and_released_at_proposal() {
+    use std::sync::{Arc, Barrier};
+    let fixture = tempfile::tempdir().unwrap();
+    let directory = fixture.path().join("state");
+    let session = Uuid::new_v4();
+    let mut config = Config::default();
+    config.agents.max_workers = 1;
+    let plan: Plan = toml::from_str("[validation]\nbase_image='image'\nbuild_script='build.sh'\ntest_script='test.sh'\n[[tasks]]\nid='first'\nworker='worker-01'\ndescription='fixture'\nacceptance=['pass']\nscope=['first']\n[[tasks]]\nid='second'\nworker='worker-02'\ndescription='fixture'\nacceptance=['pass']\nscope=['second']\n").unwrap();
+    let mut store = Registry::open(Some(&directory), true)
+        .unwrap()
+        .into_tasks(session);
+    store
+        .initialize(
+            Path::new("/fixture/session.json"),
+            &plan,
+            "digest",
+            "codex",
+            None,
+            None,
+        )
+        .unwrap();
+    for task in &plan.tasks {
+        store
+            .transition(&task.id, State::Queued, Update::default())
+            .unwrap();
+    }
+    configure_claim(&mut store, &config);
+    let barrier = Arc::new(Barrier::new(2));
+    let admitted = std::thread::scope(|scope| {
+        let claims: Vec<_> = plan
+            .tasks
+            .iter()
+            .map(|task| {
+                let directory = &directory;
+                let config = &config;
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let mut peer = Registry::open(Some(directory), false)
+                        .unwrap()
+                        .into_tasks(session);
+                    barrier.wait();
+                    peer.claim(task, config, "source").unwrap()
+                })
+            })
+            .collect();
+        claims
+            .into_iter()
+            .map(|claim| claim.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(admitted.iter().filter(|claimed| **claimed).count(), 1);
+    let winner = &plan.tasks[usize::from(!admitted[0])];
+    let loser = &plan.tasks[usize::from(admitted[0])];
+    let paused = store.request_concurrency(&config, 0).unwrap();
+    assert_eq!(paused.active_provider_turns, 1);
+    assert_eq!(paused.effective_max_workers, 0);
+    assert!(!store.claim(loser, &config, "source").unwrap());
+    assert!(!store.load(&winner.id).unwrap().cancel_requested);
+    assert_eq!(store.load(&loser.id).unwrap().attempts, 0);
+    store
+        .transition(&winner.id, State::Applying, Update::default())
+        .unwrap();
+    store
+        .transition(&winner.id, State::Waiting, Update::default())
+        .unwrap();
+    assert_eq!(
+        store
+            .report()
+            .unwrap()
+            .concurrency
+            .unwrap()
+            .active_provider_turns,
+        0
+    );
+    assert_eq!(
+        store.request_concurrency(&config, 2).unwrap_err().code,
+        ErrorCode::InvalidArguments
+    );
+    assert_eq!(
+        store
+            .request_concurrency(&config, 1)
+            .unwrap()
+            .effective_max_workers,
+        1
+    );
+    let now = crate::resources::now_ms();
+    let mut sample = crate::resources::tests::healthy(now);
+    sample.host_cpu_used_percent = Some(99.0);
+    let pressured = crate::resources::Report::evaluate(sample, None, &config);
+    store
+        .db()
+        .execute(
+            "UPDATE resource_status SET current_json=?1 WHERE engine='fixture'",
+            [serde_json::to_string(&pressured).unwrap()],
+        )
+        .unwrap();
+    assert!(!store.claim(loser, &config, "source").unwrap());
+    let limited = store.report().unwrap().concurrency.unwrap();
+    assert_eq!(limited.effective_max_workers, 0);
+    assert_eq!(limited.reason, "resource_critical");
+    assert_eq!(store.load(&loser.id).unwrap().attempts, 0);
+    let recovered =
+        crate::resources::Report::evaluate(crate::resources::tests::healthy(now), None, &config);
+    store
+        .db()
+        .execute(
+            "UPDATE resource_status SET current_json=?1 WHERE engine='fixture'",
+            [serde_json::to_string(&recovered).unwrap()],
+        )
+        .unwrap();
+    assert!(store.claim(loser, &config, "source").unwrap());
+    assert_eq!(store.load(&winner.id).unwrap().state, State::Waiting);
+    assert_eq!(
+        store
+            .report()
+            .unwrap()
+            .concurrency
+            .unwrap()
+            .active_provider_turns,
+        1
+    );
+}
+
+#[test]
+fn concurrency_decisions_coalesce_and_requested_ceiling_survives_reopen() {
+    let fixture = tempfile::tempdir().unwrap();
+    let directory = fixture.path().join("state");
+    let session = Uuid::new_v4();
+    let mut config = Config::default();
+    config.agents.max_workers = 4;
+    let plan: Plan = toml::from_str("[validation]\nbase_image='image'\nbuild_script='build.sh'\ntest_script='test.sh'\n[[tasks]]\nid='task'\nworker='worker-01'\ndescription='fixture'\nacceptance=['pass']\nscope=['file']\n").unwrap();
+    let mut store = Registry::open(Some(&directory), true)
+        .unwrap()
+        .into_tasks(session);
+    store
+        .initialize(
+            Path::new("/fixture/session.json"),
+            &plan,
+            "digest",
+            "codex",
+            None,
+            None,
+        )
+        .unwrap();
+    let id = session.to_string();
+    let now = 10_000;
+    concurrency::configure(store.db(), &id, &config, now).unwrap();
+    let missing = concurrency::status(store.db(), &id, now).unwrap().unwrap();
+    assert_eq!(missing.effective_max_workers, 0);
+    assert_eq!(missing.reason, "resource_sample_unavailable");
+    let report =
+        crate::resources::Report::evaluate(crate::resources::tests::healthy(now), None, &config);
+    let raw = serde_json::to_string(&report).unwrap();
+    store.db().execute("INSERT INTO resource_status(engine,current_json,published_json,published_at_ms,policy) VALUES('fixture',?1,?1,?2,?3)", params![raw, now as i64, concurrency::resource_policy(&config).unwrap()]).unwrap();
+    let healthy = concurrency::publish(store.db(), &id, now).unwrap();
+    assert_eq!(healthy.effective_max_workers, 4);
+    concurrency::publish(store.db(), &id, now + 500).unwrap();
+    let events = journal::read(store.db(), session, 0, 100).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "session.concurrency_changed")
+            .count(),
+        2
+    );
+    let paused = concurrency::request(store.db(), &id, &config, 0, now + 500).unwrap();
+    assert_eq!(paused.reason, "operator_paused");
+    drop(store);
+    let mut store = Registry::open(Some(&directory), false)
+        .unwrap()
+        .into_tasks(session);
+    assert_eq!(
+        store
+            .report()
+            .unwrap()
+            .concurrency
+            .unwrap()
+            .requested_max_workers,
+        0
+    );
+    let resumed = concurrency::request(store.db(), &id, &config, 3, now + 500).unwrap();
+    assert_eq!(resumed.effective_max_workers, 3);
+    store.db().execute_batch("CREATE TRIGGER reject_concurrency BEFORE INSERT ON project_events WHEN NEW.event_type='session.concurrency_changed' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
+    assert!(store.request_concurrency(&config, 0).is_err());
+    assert_eq!(
+        store
+            .report()
+            .unwrap()
+            .concurrency
+            .unwrap()
+            .requested_max_workers,
+        3
+    );
+    store
+        .db()
+        .execute_batch("DROP TRIGGER reject_concurrency")
+        .unwrap();
+    concurrency::observation_failed(store.db(), &id, now + 500).unwrap();
+    let unavailable = concurrency::status(store.db(), &id, now + 500)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unavailable.reason, "resource_observation_unavailable");
+    assert_eq!(unavailable.effective_max_workers, 0);
+    concurrency::observed(
+        store.db(),
+        &concurrency::resource_policy(&config).unwrap(),
+        now + 500,
+    )
+    .unwrap();
+    assert_eq!(
+        concurrency::status(store.db(), &id, now + 500)
+            .unwrap()
+            .unwrap()
+            .effective_max_workers,
+        3
+    );
+    let stale = concurrency::publish(store.db(), &id, now + 10_000).unwrap();
+    assert_eq!(stale.effective_max_workers, 0);
+    assert_eq!(stale.reason, "resource_sample_stale");
+    assert_eq!(stale.resource_sample_age_ms, Some(10_000));
+    assert!(!stale.provider_pause_resume);
+    assert!(!stale.aggregate_provider_memory_and_pids);
 }

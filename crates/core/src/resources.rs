@@ -380,6 +380,29 @@ fn storage_level(percent: f64, available: u64, floor: u64, soft: u32, hard: u32)
 }
 
 impl Report {
+    /// Provider capacity is independent of the number of Docker workloads.
+    pub(crate) fn provider_ceiling(
+        &self,
+        configured: u32,
+        adaptive: bool,
+        cooldown_ms: u64,
+    ) -> u32 {
+        if self.sample.host_memory_headroom_bytes.unwrap_or_default() < 512 * MIB {
+            return 0;
+        }
+        match self.state {
+            State::Normal => configured,
+            State::Recovery if adaptive => configured.min(recovery_cohort(
+                self.sample.measured_at_ms,
+                self.since_ms,
+                self.clear_since_ms,
+                cooldown_ms,
+            )),
+            State::Recovery => configured,
+            _ => 0,
+        }
+    }
+
     pub(crate) fn evaluate(sample: Sample, previous: Option<&Self>, config: &Config) -> Self {
         let (pressure, clear) = sample.decisions(config);
         let now = sample.measured_at_ms;
@@ -429,10 +452,10 @@ impl Report {
         };
         if state == State::Recovery {
             // Admit a small cohort first. The next stable window restores the full budget.
-            let step = clear_since_ms.map_or(0, |clear| {
-                (now.saturating_sub(since_ms.max(clear)) / (cooldown / 2).max(1)).min(1) as u32
-            });
-            capacity.workloads = capacity.workloads.min(1 + step);
+            capacity.workloads =
+                capacity
+                    .workloads
+                    .min(recovery_cohort(now, since_ms, clear_since_ms, cooldown));
         } else if state != State::Normal {
             capacity.workloads = 0;
         }
@@ -465,6 +488,12 @@ impl Report {
         }
         Ok(())
     }
+}
+
+fn recovery_cohort(now: u64, since: u64, clear: Option<u64>, cooldown: u64) -> u32 {
+    1 + clear.map_or(0, |clear| {
+        (now.saturating_sub(since.max(clear)) / (cooldown / 2).max(1)).min(1) as u32
+    })
 }
 
 pub(crate) fn deferred(message: impl Into<String>) -> Error {

@@ -17,12 +17,11 @@ use std::{
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::{
     config::Config,
-    discovery::{host, storage},
     error::{Error, ErrorCode, Result},
     execution::{self, Phase, RunRequest},
     foundation::digest::sha256,
@@ -36,11 +35,20 @@ use self::{
     store::{Store, Update},
 };
 
+pub use crate::runtime::tasks::concurrency::ConcurrencyStatus;
 pub use repair::{Attempt as ProviderAttempt, Request as RepairRequest};
 pub use store::{SessionStatus, State, TaskStatus};
 
 pub fn status(config: &Config, session: Uuid) -> Result<SessionStatus> {
     Registry::open_tasks(config, session)?.report()
+}
+
+pub fn set_concurrency(
+    config: &Config,
+    session: Uuid,
+    max_workers: u32,
+) -> Result<ConcurrencyStatus> {
+    Registry::open_tasks(config, session)?.request_concurrency(config, max_workers)
 }
 
 #[derive(Serialize)]
@@ -178,6 +186,7 @@ pub async fn run_with_goal(
         crate::evidence::save_plan(project, session.session_id, plan_snapshot.as_bytes())?;
     }
     store.reconcile_interrupted(true)?;
+    store.configure_concurrency(config)?;
     if store
         .report()?
         .tasks
@@ -274,98 +283,124 @@ enum Progress {
 
 impl Controller<'_> {
     async fn coordinate(&self, store: &mut Store) -> Result<SessionStatus> {
+        let released = Notify::new();
         let mut jobs = FuturesUnordered::new();
         let (shutdown, shutdown_requested) = watch::channel(false);
         let result = async {
-        let mut running = BTreeSet::new();
-        let mut deferred = BTreeSet::new();
-        let mut action_required = BTreeSet::new();
-        let mut interrupted = false;
-        let bound = self.config.agents.max_workers + self.config.resources.max_workloads;
-        loop {
-            let states = store.tasks()?;
-            let mut finalized = false;
-            let mut eligible = self.plan.tasks.iter().collect::<Vec<_>>();
-            eligible.sort_by_key(|task| (std::cmp::Reverse(task.priority), &task.id));
-            for task in eligible {
-                let record = &states[&task.id];
-                if record.state.terminal() || running.contains(task.id.as_str()) {
-                    continue;
+            let mut running = BTreeSet::new();
+            let mut deferred = BTreeSet::new();
+            let mut action_required = BTreeSet::new();
+            let mut interrupted = false;
+            let bound = self.config.agents.max_workers + self.config.resources.max_workloads;
+            let period = Duration::from_secs(self.config.resources.monitor_interval_seconds);
+            let initial = execution::observe_idle(self.config, self.workspace).await;
+            let mut observation_failed = !record_observation(store, initial)?;
+            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Keep the in-progress sample across scheduler wakeups. Driving the
+            // observation alongside jobs prevents slow probes from starving
+            // provider I/O or validation cleanup at short monitor intervals.
+            let observations = futures_util::stream::unfold(interval, |mut ticks| async move {
+                ticks.tick().await;
+                let result = execution::observe_idle(self.config, self.workspace).await;
+                Some((result, ticks))
+            });
+            tokio::pin!(observations);
+            loop {
+                let report = store.report()?;
+                let capacity = report.concurrency.as_ref().expect("initialized session concurrency");
+                let states: BTreeMap<_, _> = report.tasks.into_iter().map(|task| (task.id.clone(), task)).collect();
+                let preparing = running.iter().filter(|id| needs_provider(states[**id].state)).count() as u32;
+                let mut available = capacity.available().saturating_sub(preparing);
+                let mut finalized = false;
+                let mut eligible = self.plan.tasks.iter().collect::<Vec<_>>();
+                eligible.sort_by_key(|task| (std::cmp::Reverse(task.priority), &task.id));
+                for task in eligible {
+                    let record = &states[&task.id];
+                    if record.state.terminal() || running.contains(task.id.as_str()) {
+                        continue;
+                    }
+                    if record.cancel_requested {
+                        store.transition(&task.id, State::Cancelled, Update::default())?;
+                        finalized = true;
+                        continue;
+                    }
+                    if matches!(record.state, State::Created | State::Queued)
+                        && task.depends_on.iter().any(|id| {
+                            let state = states[id].state;
+                            state.terminal() && state != State::Passed
+                        })
+                    {
+                        store.transition(
+                            &task.id,
+                            State::Blocked,
+                            Update {
+                                detail: Some("A prerequisite did not pass managed validation."),
+                                ..Update::default()
+                            },
+                        )?;
+                        finalized = true;
+                        continue;
+                    }
+                    if !ready(task, &states)
+                        || deferred.contains(task.id.as_str())
+                        || action_required.contains(task.id.as_str())
+                        || running.len() as u32 >= bound
+                        || observation_failed
+                    {
+                        continue;
+                    }
+                    if record.state == State::Created {
+                        store.transition(&task.id, State::Queued, Update::default())?;
+                    }
+                    if needs_provider(record.state) {
+                        if available == 0 {
+                            store.defer(&task.id, "Provider admission deferred by the effective worker limit.", None)?;
+                            deferred.insert(task.id.as_str());
+                            continue;
+                        }
+                        available -= 1;
+                    }
+                    running.insert(task.id.as_str());
+                    jobs.push(self.task(task, shutdown_requested.clone(), &released));
                 }
-                if record.cancel_requested {
-                    store.transition(&task.id, State::Cancelled, Update::default())?;
-                    finalized = true;
-                    continue;
+                if jobs.is_empty() {
+                    if finalized {
+                        continue;
+                    }
+                    let report = store.report()?;
+                    if !self.supervised || deferred.is_empty() || !action_required.is_empty()
+                        || observation_failed || report.tasks.iter().all(|task| task.state.terminal())
+                    {
+                        return Ok(report);
+                    }
                 }
-                if matches!(record.state, State::Created | State::Queued)
-                    && task.depends_on.iter().any(|id| {
-                        let state = states[id].state;
-                        state.terminal() && state != State::Passed
-                    })
-                {
-                    store.transition(
-                        &task.id,
-                        State::Blocked,
-                        Update {
-                            detail: Some("A prerequisite did not pass managed validation."),
-                            ..Update::default()
-                        },
-                    )?;
-                    finalized = true;
-                    continue;
-                }
-                if !ready(task, &states)
-                    || deferred.contains(task.id.as_str())
-                    || action_required.contains(task.id.as_str())
-                    || running.len() as u32 >= bound
-                {
-                    continue;
-                }
-                if record.state == State::Created {
-                    store.transition(&task.id, State::Queued, Update::default())?;
-                }
-                running.insert(task.id.as_str());
-                jobs.push(self.task(task, shutdown_requested.clone()));
-            }
-            if jobs.is_empty() {
-                if finalized {
-                    continue;
-                }
-                let report=store.report()?;
-                if !self.supervised || deferred.is_empty() || !action_required.is_empty() || report.tasks.iter().all(|task|task.state.terminal()) {return Ok(report);}
-                let period=Duration::from_secs(self.config.resources.monitor_interval_seconds);
                 tokio::select! {
                     biased;
-                    signal=tokio::signal::ctrl_c(), if !interrupted=>{
-                        signal.map_err(|_|Error::new(ErrorCode::Io,"Could not install the orchestration interrupt handler."))?;
-                        store.request_cancel(None)?;let _=shutdown.send(true);interrupted=true;
+                    signal = tokio::signal::ctrl_c(), if !interrupted => {
+                        signal.map_err(|_| Error::new(ErrorCode::Io, "Could not install the orchestration interrupt handler."))?;
+                        store.request_cancel(None)?;
+                        let _ = shutdown.send(true);
+                        interrupted = true;
                     }
-                    sampled=async {tokio::time::sleep(period).await;execution::observe_idle(self.config,self.workspace).await}=>{
-                        if let Err(error)=sampled && error.code!=ErrorCode::ResourceDeferred {
-                            store.session_action("resource_observation_unavailable",&error.message)?;
-                            return store.report();
+                    _ = released.notified() => {
+                        deferred.clear();
+                    }
+                    completed = jobs.next(), if !jobs.is_empty() => {
+                        let (task, result) = completed.expect("active task future");
+                        running.remove(task);
+                        match result? {
+                            Progress::Advanced => deferred.clear(),
+                            Progress::Capacity => { deferred.insert(task); }
+                            Progress::ActionRequired => { action_required.insert(task); }
                         }
                     }
-                }
-                deferred.clear();continue;
-            }
-            let completed = tokio::select! {
-                biased;
-                signal = tokio::signal::ctrl_c(), if !interrupted => {
-                    if signal.is_err() {
-                        return Err(Error::new(ErrorCode::Io, "Could not install the orchestration interrupt handler."));
+                    observed = observations.next(), if !observation_failed => {
+                        observation_failed = !record_observation(store, observed.expect("continuous resource observations"))?;
+                        deferred.clear();
                     }
-                    store.request_cancel(None)?;
-                    let _ = shutdown.send(true);
-                    interrupted = true;
-                    continue;
                 }
-                completed = jobs.next() => completed.expect("active task future"),
-            };
-            let (task, result) = completed;
-            running.remove(task);
-            match result?{Progress::Advanced=>deferred.clear(),Progress::Capacity=>{deferred.insert(task);},Progress::ActionRequired=>{action_required.insert(task);}}
-        }
+            }
         }.await;
         if result.is_err() {
             // Keep driving the child futures so their provider groups and owned
@@ -380,13 +415,14 @@ impl Controller<'_> {
         &'a self,
         task: &'a Task,
         shutdown: watch::Receiver<bool>,
+        released: &'a Notify,
     ) -> (&'a str, Result<Progress>) {
         let run = async {
             let mut store = Registry::open_tasks(self.config, self.session)?;
             let (signal, cancel) = watch::channel(false);
             let mut cancellation_store = Registry::open_tasks(self.config, self.session)?;
             let result = {
-                let worker = self.perform(&mut store, task, cancel);
+                let worker = self.perform(&mut store, task, cancel, released);
                 tokio::pin!(worker);
                 tokio::select! {
                     biased;
@@ -485,6 +521,7 @@ impl Controller<'_> {
         store: &mut Store,
         task: &Task,
         cancel: watch::Receiver<bool>,
+        released: &Notify,
     ) -> Result<Progress> {
         let mut record = store.load(&task.id)?;
         if *cancel.borrow() || record.cancel_requested {
@@ -524,17 +561,8 @@ impl Controller<'_> {
                 None
             };
             let packet = packet(self, task, &source, &dependencies, repair.as_ref())?;
-            if !provider_admission(self.config, &source.workspace).await? || *cancel.borrow() {
-                return if *cancel.borrow() {
-                    Err(cancel_error())
-                } else {
-                    store.defer(
-                        &task.id,
-                        "Provider admission deferred by host resource policy.",
-                        None,
-                    )?;
-                    Ok(Progress::Capacity)
-                };
+            if *cancel.borrow() {
+                return Err(cancel_error());
             }
             if !store.claim(task, self.config, &source.revision)? {
                 if store.load(&task.id)?.state.terminal() {
@@ -587,6 +615,7 @@ impl Controller<'_> {
                     ..Update::default()
                 },
             )?;
+            released.notify_one();
             let revision = workspace::apply(
                 self.config,
                 self.manifest,
@@ -865,38 +894,26 @@ async fn wait_for_cancel(store: &mut Store, task: &str) -> Result<()> {
     }
 }
 
-async fn provider_admission(config: &Config, workspace: &Path) -> Result<bool> {
-    if !execution::provider_admission_allowed(config)? {
-        return Ok(false);
+fn record_observation(store: &mut Store, observation: Result<()>) -> Result<bool> {
+    match observation {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == ErrorCode::ResourceDeferred => {
+            store.refresh_concurrency()?;
+            Ok(true)
+        }
+        Err(error) => {
+            store.observation_failed()?;
+            store.session_action("resource_observation_unavailable", &error.message)?;
+            Ok(false)
+        }
     }
-    let host = host::discover().await;
-    let memory = host
-        .memory
-        .available_bytes
-        .as_value()
-        .or_else(|| host.memory.reclaimable_estimate_bytes.as_value());
-    let total = host.memory.total_bytes.as_value();
-    let memory_ok = memory.zip(total).is_some_and(|(headroom, total)| {
-        *headroom
-            >= (*total / 100 * u64::from(config.resources.memory_soft_percent))
-                .max(512 * 1024 * 1024)
-    });
-    let cpu_ok = host
-        .cpu
-        .utilization_percent
-        .as_value()
-        .is_some_and(|usage| *usage < f64::from(config.resources.cpu_soft_percent));
-    let temporary = config
-        .project
-        .as_ref()
-        .map_or_else(std::env::temp_dir, crate::project::Project::temporary_root);
-    let disk_ok = [workspace, temporary.as_path()].into_iter().all(|path| {
-        storage::fs_measurement(path).is_some_and(|disk| {
-            disk.available_bytes > u64::from(config.storage.minimum_free_space_gb) * 1_000_000_000
-                && disk.used_percent < f64::from(config.storage.soft_limit_percent)
-        })
-    });
-    Ok(memory_ok && cpu_ok && disk_ok)
+}
+
+fn needs_provider(state: State) -> bool {
+    matches!(
+        state,
+        State::Created | State::Queued | State::AwaitingRepair
+    )
 }
 
 fn packet(
