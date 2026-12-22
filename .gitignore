@@ -2,3 +2,7 @@ target/
 .idea/
 logs/
 graphify-out/
+/.agentflow/
+.DS_Store
+/docs/
+/PROJECT_SPEC.md
