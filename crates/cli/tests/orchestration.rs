@@ -244,7 +244,15 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
         assert_eq!(successful, 2);
     }
     let status = json_output(cli().args(["session", "status", "--id", id]), 0);
-    assert_eq!(status, report);
+    assert_eq!(status["session_id"], report["session_id"]);
+    assert_eq!(status["tasks"], report["tasks"]);
+    assert_eq!(
+        status["concurrency"]["configured_max_workers"],
+        report["concurrency"]["configured_max_workers"]
+    );
+    assert_eq!(status["concurrency"]["active_provider_turns"], 0);
+    assert_eq!(status["concurrency"]["active_docker_workloads"], 0);
+    assert!(status["concurrency"]["resource_sample_age_ms"].is_number());
     let journal = command(cli().args(["session", "watch", "--id", id, "--jsonl"]), 0);
     let events: Vec<Value> = String::from_utf8(journal.stdout)
         .unwrap()
@@ -305,7 +313,14 @@ fn orchestration_records_retry_scope_dependencies_and_real_container_validation(
             .arg(&plan),
         130,
     );
-    assert_eq!(repeated, report);
+    assert_eq!(repeated["session_id"], report["session_id"]);
+    assert_eq!(repeated["goal_id"], report["goal_id"]);
+    assert_eq!(repeated["tasks"], report["tasks"]);
+    assert_eq!(
+        repeated["concurrency"]["requested_max_workers"],
+        report["concurrency"]["requested_max_workers"]
+    );
+    assert_eq!(repeated["concurrency"]["active_provider_turns"], 0);
 }
 
 fn git(path: &Path, args: &[&str]) -> String {

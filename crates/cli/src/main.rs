@@ -174,6 +174,13 @@ enum SessionAction {
         #[arg(long)]
         timeout_seconds: Option<u64>,
     },
+    /// Set the session's ceiling for new provider turns (zero pauses admission).
+    Concurrency {
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        max_workers: u32,
+    },
     /// Request cancellation of a session or one explicitly selected task.
     Cancel {
         #[arg(long)]
@@ -580,6 +587,19 @@ async fn execute(cli: Cli) -> Result<u8> {
                         )
                     }
                 }
+            }
+            .map_err(output_error)?;
+            return Ok(0);
+        }
+        Action::Session {
+            action: SessionAction::Concurrency { id, max_workers },
+        } => {
+            let result = orchestration::set_concurrency(&config, *id, *max_workers)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                write_json(&mut out, &result)
+            } else {
+                human::concurrency(&mut out, &result)
             }
             .map_err(output_error)?;
             return Ok(0);

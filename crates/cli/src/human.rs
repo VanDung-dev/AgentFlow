@@ -105,6 +105,35 @@ pub fn recovery(out: &mut impl Write, report: &agentflow_core::recovery::Report)
     Ok(())
 }
 
+pub fn concurrency(
+    out: &mut impl Write,
+    status: &agentflow_core::orchestration::ConcurrencyStatus,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "Session {} provider turns: {} active, {} effective, {} requested, {} configured",
+        status.session_id,
+        status.active_provider_turns,
+        status.effective_max_workers,
+        status.requested_max_workers,
+        status.configured_max_workers
+    )?;
+    writeln!(
+        out,
+        "Project provider turns: {} active / {}; Docker workloads: {} active / {} effective / {} configured",
+        status.project_active_provider_turns,
+        status.project_provider_ceiling,
+        status.project_active_docker_workloads,
+        status.effective_docker_workloads,
+        status.configured_max_workloads
+    )?;
+    writeln!(
+        out,
+        "Admission: {} (resource sample age {:?} ms)",
+        status.reason, status.resource_sample_age_ms
+    )
+}
+
 pub fn orchestration(
     out: &mut impl Write,
     report: &agentflow_core::orchestration::SessionStatus,
@@ -112,6 +141,9 @@ pub fn orchestration(
     writeln!(out, "Orchestration session {}", report.session_id)?;
     if let Some(goal) = &report.goal_id {
         writeln!(out, "Goal {goal}")?;
+    }
+    if let Some(limits) = &report.concurrency {
+        concurrency(out, limits)?;
     }
     for task in &report.tasks {
         writeln!(out, "  {} ({}) {:?}", task.id, task.worker, task.state)?;
@@ -145,6 +177,9 @@ pub fn resource_status(
             "  Unknown legacy reservations {}",
             status.unknown_reservations
         )?;
+    }
+    for limits in &status.concurrency {
+        concurrency(out, limits)?;
     }
     for engine in &status.engines {
         let view = &engine.report;

@@ -386,12 +386,20 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.interrupt();
         if let Some(mut child) = self.0.take() {
-            let _ = child.wait();
+            let id = child.id().to_string();
+            let (send, receive) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let _ = send.send(child.wait());
+            });
+            if receive.recv_timeout(Duration::from_secs(10)).is_err() {
+                let _ = Command::new("kill").args(["-TERM", &id]).output();
+            }
+            waiter.join().unwrap();
         }
     }
 }
 
-fn provider_fixture(path: &Path, calls: &Path) {
+fn provider_fixture(path: &Path, calls: &Path, gate: Option<&Path>) {
     let calls = calls.to_str().unwrap().replace('\'', "'\"'\"'");
     let mut script = String::from(
         r#"#!/bin/sh
@@ -412,6 +420,12 @@ case "$input" in
         script.push_str(&format!(
             "*'\"id\":\"{task}\"'*)\nprintf '%s\\n' '{task}' >> '{calls}'\n"
         ));
+        if task == "first"
+            && let Some(gate) = gate
+        {
+            let gate = gate.to_str().unwrap().replace('\'', "'\"'\"'");
+            script.push_str(&format!("printf 'ready\\n' > '{gate}/provider-ready'\ncat '{gate}/provider-release' >/dev/null\n"));
+        }
         for event in [
             serde_json::json!({"type":"thread.started","thread_id":"d7cf705a-eaa0-4ccf-93a5-2c171f81f410"}),
             serde_json::json!({"type":"turn.started"}),
@@ -445,7 +459,7 @@ fn supervised_capacity_wait_replays_events_and_requires_no_extra_inference() {
     let bin = fixture.root.join("bin");
     fs::create_dir(&bin).unwrap();
     let calls = fixture.root.join("provider-calls");
-    provider_fixture(&bin.join("codex"), &calls);
+    provider_fixture(&bin.join("codex"), &calls, None);
     let mut paths = vec![bin];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let path = std::env::join_paths(paths).unwrap();
@@ -517,16 +531,12 @@ fn supervised_capacity_wait_replays_events_and_requires_no_extra_inference() {
         75,
     );
     assert_eq!(timeout["status"], "timeout");
-    loop {
-        let event = receiver
-            .recv_timeout(Duration::from_secs(30))
-            .expect("idle resource sample event");
-        let resource = event["event_type"] == "resource.pressure";
-        events.push(event);
-        if resource {
-            break;
-        }
-    }
+    // Phase 12 observes capacity before the first scheduling decision.
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event_type"] == "resource.pressure")
+    );
     assert!(!calls.exists());
     let db = Connection::open(state.join("registry.sqlite3")).unwrap();
     db.execute(
@@ -650,4 +660,225 @@ fn supervised_capacity_wait_replays_events_and_requires_no_extra_inference() {
     );
     assert_eq!(terminal["event"]["event_type"], "session.completed");
     assert_eq!(terminal["session_exit_code"], 0);
+}
+
+#[test]
+#[ignore = "requires local Docker with preloaded AGENTFLOW_LIVE_BASE and a deterministic gated provider fixture"]
+fn operator_ceiling_drains_provider_and_reopens_while_docker_is_busy() {
+    let base = std::env::var("AGENTFLOW_LIVE_BASE").unwrap();
+    let fixture = Fixture::new();
+    let auth = fixture.root.join("auth.json");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&auth)
+        .unwrap()
+        .write_all(b"{}")
+        .unwrap();
+    fs::write(&fixture.policy, format!(
+        "[execution]\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=60\n[resources]\nmax_workloads=1\nmonitor_interval_seconds=1\ncooldown_seconds=3\n[agents]\nmax_workers=1\nmax_attempts=1\ntimeout_seconds=60\nadaptive_concurrency=true\n[providers]\ncodex_auth_file={}\n",
+        serde_json::to_string(&auth).unwrap()
+    )).unwrap();
+    // Only the highest-priority worker's build waits at the FIFO gate.
+    // The first provider is held independently by a host FIFO.
+    fs::write(fixture.repo.join("build.sh"), "set -eu\nif grep -q implemented first.txt; then\n  mkfifo /tmp/agentflow-build-ready 2>/dev/null || test -p /tmp/agentflow-build-ready\n  mkfifo /tmp/agentflow-build-release 2>/dev/null || test -p /tmp/agentflow-build-release\n  printf 'ready\\n' > /tmp/agentflow-build-ready\n  cat /tmp/agentflow-build-release >/dev/null\nfi\nprintf 'build passed\\n'\n").unwrap();
+    git(&fixture.repo, &["add", "build.sh"]);
+    git(&fixture.repo, &["commit", "-qm", "gate first validation"]);
+    let bin = fixture.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let calls = fixture.root.join("provider-calls");
+    for name in ["provider-ready", "provider-release"] {
+        output(Command::new("mkfifo").arg(fixture.root.join(name)), 0);
+    }
+    provider_fixture(&bin.join("codex"), &calls, Some(&fixture.root));
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    let cli = || {
+        let mut command = fixture.cli();
+        command.env("PATH", &path);
+        command
+    };
+    let session = json(cli().args(["worktree", "create", "--count", "2"]), 0);
+    let id = session["session_id"].as_str().unwrap();
+    let manifest = session["manifest"].as_str().unwrap();
+    let plan = fixture.root.join("plan.toml");
+    // Deliberately list the lower-priority task first.
+    fs::write(&plan, format!("[validation]\nbase_image='{base}'\nbuild_script='build.sh'\ntest_script='test.sh'\n[[tasks]]\nid='after'\nworker='worker-02'\ndescription='Second'\nacceptance=['Pass']\nscope=['after.txt']\npriority=10\n[[tasks]]\nid='first'\nworker='worker-01'\ndescription='First'\nacceptance=['Pass']\nscope=['first.txt']\npriority=100\n")).unwrap();
+    let ready_path = fixture.root.join("provider-ready");
+    let (ready_sender, ready_receiver) = mpsc::channel();
+    let provider_ready = std::thread::spawn(move || {
+        let ready = fs::read_to_string(ready_path).unwrap();
+        let _ = ready_sender.send(ready);
+    });
+    let mut follower =
+        ChildGuard::start(cli().args(["session", "watch", "--id", id, "--follow", "--jsonl"]));
+    let stream = BufReader::new(follower.take_stdout());
+    let (sender, receiver) = mpsc::channel::<Value>();
+    let reader = std::thread::spawn(move || {
+        for line in stream.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if sender.send(serde_json::from_str(&line).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let supervisor = ChildGuard::start(
+        cli()
+            .args(["orchestrate", "--manifest", manifest, "--plan"])
+            .arg(&plan)
+            .args(["--allow-remote-inference", "--wait"]),
+    );
+    assert_eq!(
+        ready_receiver
+            .recv_timeout(Duration::from_secs(35))
+            .unwrap(),
+        "ready\n"
+    );
+    provider_ready.join().unwrap();
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "first\n");
+    let pause = json(
+        cli().args(["session", "concurrency", "--id", id, "--max-workers", "0"]),
+        0,
+    );
+    assert_eq!(pause["effective_max_workers"], 0);
+    assert_eq!(pause["requested_max_workers"], 0);
+    assert_eq!(pause["configured_max_workers"], 1);
+    assert_eq!(pause["active_provider_turns"], 1);
+    assert_eq!(pause["reason"], "operator_paused");
+    assert!(pause["resource_sample_age_ms"].is_number());
+    assert_eq!(pause["provider_pause_resume"], false);
+    assert_eq!(pause["aggregate_provider_memory_and_pids"], false);
+    let invalid = output(
+        cli().args(["session", "concurrency", "--id", id, "--max-workers", "2"]),
+        2,
+    );
+    let invalid: Value = serde_json::from_slice(&invalid.stderr).unwrap();
+    assert_eq!(invalid["error"]["code"], "invalid_arguments");
+
+    let mut events = Command::new("docker")
+        .args([
+            "events",
+            "--since",
+            "0",
+            "--filter",
+            "type=container",
+            "--filter",
+            "event=start",
+            "--filter",
+            &format!("label=io.agentflow.session={id}"),
+            "--filter",
+            "label=io.agentflow.agent=worker-01",
+            "--filter",
+            "label=io.agentflow.role=build",
+            "--format",
+            "{{.Actor.ID}}",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stream = events.stdout.take().unwrap();
+    let (start_sender, start_receiver) = mpsc::channel();
+    let docker_reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        if BufReader::new(stream).read_line(&mut line).is_ok() && !line.trim().is_empty() {
+            let _ = start_sender.send(line.trim().to_owned());
+        }
+    });
+    fs::write(fixture.root.join("provider-release"), b"go\n").unwrap();
+    let container = start_receiver.recv_timeout(Duration::from_secs(30));
+    let _ = events.kill();
+    let _ = events.wait();
+    docker_reader.join().unwrap();
+    let container = container.expect("first verified Docker build started");
+    let ready = output(Command::new("docker").args([
+        "exec", &container, "sh", "-c",
+        "set -eu; mkfifo /tmp/agentflow-build-ready 2>/dev/null || test -p /tmp/agentflow-build-ready; cat /tmp/agentflow-build-ready",
+    ]), 0);
+    assert_eq!(ready.stdout, b"ready\n");
+    let paused = json(cli().args(["session", "status", "--id", id]), 0);
+    assert_eq!(paused["concurrency"]["active_provider_turns"], 0);
+    assert_eq!(paused["concurrency"]["active_docker_workloads"], 1);
+    assert_eq!(paused["concurrency"]["effective_max_workers"], 0);
+    let pending = paused["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "after")
+        .unwrap();
+    assert_eq!(pending["attempts"], 0);
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "first\n");
+    let restored = json(
+        cli().args(["session", "concurrency", "--id", id, "--max-workers", "1"]),
+        0,
+    );
+    assert_eq!(restored["effective_max_workers"], 1);
+    assert_eq!(restored["active_docker_workloads"], 1);
+    let mut replay = Vec::new();
+    loop {
+        let event = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("second provider transition while first build is held");
+        let applied = event["event_type"] == "task.transition"
+            && event["task_id"] == "after"
+            && event["payload"]["state"] == "applying";
+        replay.push(event);
+        if applied {
+            break;
+        }
+    }
+    // The second turn completed while the first Docker reservation remained held.
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "first\nafter\n");
+    let concurrent = json(cli().args(["status"]), 0);
+    assert_eq!(concurrent["reserved"]["workloads"], 1);
+    output(
+        Command::new("docker").args([
+            "exec",
+            &container,
+            "sh",
+            "-c",
+            "printf 'go\\n' > /tmp/agentflow-build-release",
+        ]),
+        0,
+    );
+    let result = supervisor.finish();
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(
+        result["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["state"] == "passed" && task["attempts"] == 1)
+    );
+    assert_eq!(result["concurrency"]["active_provider_turns"], 0);
+    assert_eq!(result["concurrency"]["active_docker_workloads"], 0);
+    assert!(
+        replay
+            .iter()
+            .any(|event| event["event_type"] == "session.concurrency_changed"
+                && event["payload"]["reason"] == "operator_paused")
+    );
+    assert!(replay.iter().any(|event| {
+        event["event_type"] == "session.concurrency_changed"
+            && event["payload"]["requested_max_workers"] == 1
+            && event["sequence"].as_u64().unwrap()
+                > replay
+                    .iter()
+                    .find(|event| event["payload"]["reason"] == "operator_paused")
+                    .unwrap()["sequence"]
+                    .as_u64()
+                    .unwrap()
+    }));
+    follower.interrupt();
+    assert_eq!(follower.finish().status.code(), Some(130));
+    reader.join().unwrap();
 }
