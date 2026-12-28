@@ -29,7 +29,7 @@ scope = ["src/parser.rs"]
 priority = 50
 ```
 
-Each task needs a distinct provisioned worker. Use `depends_on` for ordering and `requires_source` for dependencies whose commits must already be in the worker's ancestry. Overlapping scopes require dependency ordering. Keep validation scripts and protected paths outside task scopes. Plans are immutable once bound to a session.
+The plan always needs its own `[validation]` table; the defaults in `.agentflow.toml` do not apply here. Each task needs a distinct provisioned worker. Use `depends_on` for ordering and `requires_source` for dependencies whose commits must already be in the worker's ancestry. Overlapping scopes require dependency ordering. Keep validation scripts and protected paths outside task scopes. Plans are immutable once bound to a session.
 
 ## Run and observe
 
