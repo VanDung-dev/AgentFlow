@@ -10,22 +10,65 @@ use crate::{
     project_fs::worker_id,
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Policy {
     pub base_image: String,
     pub build_script: String,
     pub unit_script: String,
     pub integration_script: String,
     pub regression_script: String,
-    #[serde(default)]
     pub static_analysis: Check,
-    #[serde(default)]
     pub security: Check,
-    #[serde(default)]
     pub protected_paths: Vec<String>,
     pub reviewers: BTreeMap<String, Signer>,
     pub approvers: BTreeMap<String, Signer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyInput {
+    base_image: String,
+    build_script: String,
+    unit_script: String,
+    #[serde(default)]
+    integration_script: Option<String>,
+    #[serde(default)]
+    regression_script: Option<String>,
+    #[serde(default)]
+    static_analysis: Check,
+    #[serde(default)]
+    security: Check,
+    #[serde(default)]
+    protected_paths: Vec<String>,
+    reviewers: BTreeMap<String, Signer>,
+    approvers: BTreeMap<String, Signer>,
+}
+
+impl<'de> Deserialize<'de> for Policy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = PolicyInput::deserialize(deserializer)?;
+        let integration_script = input
+            .integration_script
+            .unwrap_or_else(|| input.unit_script.clone());
+        let regression_script = input
+            .regression_script
+            .unwrap_or_else(|| input.unit_script.clone());
+        Ok(Self {
+            base_image: input.base_image,
+            build_script: input.build_script,
+            unit_script: input.unit_script,
+            integration_script,
+            regression_script,
+            static_analysis: input.static_analysis,
+            security: input.security,
+            protected_paths: input.protected_paths,
+            reviewers: input.reviewers,
+            approvers: input.approvers,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
