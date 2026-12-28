@@ -144,8 +144,28 @@ impl<'a> EvidenceCatalog<'a> {
             .map_err(sql)
     }
 
+    /// Passing runs of a commit, newest first. None count while the latest run of any test
+    /// script failed on it: quality gates run lint and security scripts as separate runs.
     pub(crate) fn passed_runs(&self, revision: &str) -> Result<Vec<String>> {
-        let mut query=self.db.prepare("SELECT r.id FROM runs r WHERE r.revision=?1 AND r.state='finished' AND (SELECT count(*) FROM evidence e WHERE e.run=r.id AND e.phase IN ('build','test') AND json_extract(e.result,'$.status')='passed')=2 ORDER BY r.started_at DESC,r.id").map_err(sql)?;
+        let mut query = self
+            .db
+            .prepare(
+                "WITH results AS (
+                    SELECT r.rowid AS seq, r.id, r.test_script AS script,
+                        json_extract(b.result,'$.status') AS build, json_extract(t.result,'$.status') AS test
+                    FROM runs r JOIN evidence b ON b.run=r.id AND b.phase='build'
+                        LEFT JOIN evidence t ON t.run=r.id AND t.phase='test'
+                    WHERE r.revision=?1 AND r.state='finished'
+                 ), verdicts AS (
+                    SELECT seq, id, script, build='passed' AND coalesce(test,'')='passed' AS passed
+                    FROM results WHERE build IN ('passed','failed','timed_out')
+                 )
+                 SELECT id FROM verdicts WHERE passed AND NOT EXISTS (
+                    SELECT 1 FROM verdicts f WHERE NOT f.passed AND NOT EXISTS (
+                        SELECT 1 FROM verdicts n WHERE n.passed AND n.script=f.script AND n.seq>f.seq))
+                 ORDER BY seq DESC",
+            )
+            .map_err(sql)?;
         query
             .query_map([revision], |row| row.get(0))
             .map_err(sql)?

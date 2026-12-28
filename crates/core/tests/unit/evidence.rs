@@ -293,6 +293,29 @@ fn only_a_finished_passing_run_with_intact_evidence_verifies_a_commit() {
     let passed = "UPDATE evidence SET result='{\"status\":\"passed\"}'";
     assert_eq!(verify(passed), blocked);
     assert_eq!(verify("UPDATE runs SET state='finished'"), Ok(fixture.run));
+
+    // A quality gate can pass one script while another fails on the same commit.
+    let other = "INSERT INTO runs(rowid,id,engine,project,session,worker,revision,snapshot,base_image,limits,build_script,test_script,state)
+        SELECT 9,'other',engine,project,session,worker,revision,snapshot,base_image,limits,build_script,'unit.sh',state FROM runs;
+        INSERT INTO evidence VALUES('other','build','{\"status\":\"passed\"}'),('other','test','{\"status\":\"failed\"}')";
+    assert_eq!(verify(other), blocked);
+    // A missing script never ran, so it says nothing about the commit.
+    let phase = |build: &str| {
+        format!(
+            "UPDATE evidence SET result='{{\"status\":\"{build}\"}}' WHERE run='other' AND phase='build'"
+        )
+    };
+    assert_eq!(verify(&phase("unavailable")), Ok(fixture.run));
+    assert_eq!(verify(&phase("passed")), blocked);
+    // Only a later pass of the same script clears a failure.
+    assert_eq!(
+        verify("UPDATE runs SET test_script='test.sh' WHERE id='other'"),
+        blocked
+    );
+    assert_eq!(
+        verify("UPDATE runs SET rowid=0 WHERE id='other'"),
+        Ok(fixture.run)
+    );
     assert_eq!(
         verified_run(&fixture.config, "abc").unwrap_err().code,
         ErrorCode::InvalidArguments

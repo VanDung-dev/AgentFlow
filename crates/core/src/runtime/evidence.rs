@@ -595,7 +595,8 @@ pub(crate) fn save_plan(project: &project::Project, session: Uuid, bytes: &[u8])
     Ok(())
 }
 
-/// The newest finished run that built and tested exactly this commit with intact evidence.
+/// The newest finished run that built and tested exactly this commit with intact evidence,
+/// provided no test script still fails on it.
 pub fn verified_run(config: &Config, revision: &str) -> Result<Uuid> {
     if !valid_revision(revision) {
         return Err(Error::new(
@@ -614,7 +615,9 @@ pub fn verified_run(config: &Config, revision: &str) -> Result<Uuid> {
     }
     Err(Error::new(
         ErrorCode::GateBlocked,
-        format!("No passing run with intact evidence is recorded for commit {revision}."),
+        format!(
+            "No passing run with intact evidence is recorded for commit {revision}, or a test script still fails on it."
+        ),
     ))
 }
 
