@@ -204,3 +204,88 @@ fn provider_recovery_ramps_independently_of_docker_capacity() {
     assert_eq!(report.state, State::Normal);
     assert_eq!(ceiling(&report), 4);
 }
+
+#[test]
+fn a_late_retry_waits_through_one_cooldown_and_is_admitted() {
+    let config = Config::default();
+    let request = Reservation::new(&config, 50);
+    let mut sample = healthy(1_000);
+    sample.host_cpu_used_percent = Some(85.0);
+    let pressured = Report::evaluate(sample, None, &config);
+    assert!(!pressured.cooling_down());
+
+    // The retry arrives long after the previous sample, so the cooldown starts over.
+    let retry = 3_600_000;
+    let mut view = Report::evaluate(healthy(retry), Some(&pressured), &config);
+    assert!(view.cooling_down());
+    assert!(view.admit(Budget::default(), request).is_err());
+    let mut elapsed = 0;
+    while view.cooling_down() {
+        elapsed += config.resources.monitor_interval_seconds * 1000;
+        view = Report::evaluate(healthy(retry + elapsed), Some(&view), &config);
+    }
+    assert_eq!(elapsed, config.resources.cooldown_seconds * 1000);
+    assert!(view.admit(Budget::default(), request).is_ok());
+}
+
+#[test]
+fn storage_percentages_apply_only_when_free_space_is_scarce() {
+    let config = Config::default();
+    let disk = |capacity: u64, free: u64| {
+        let mut sample = healthy(0);
+        sample.workspace_filesystem = Some(Filesystem {
+            capacity_bytes: capacity * GB,
+            available_bytes: free * GB,
+            used_percent: 100.0 * (capacity - free) as f64 / capacity as f64,
+        });
+        let (pressure, clear) = sample.decisions(&config);
+        (pressure.storage, clear)
+    };
+    // 80% and 91% used, with far more room than the 20 GB floor.
+    assert_eq!(disk(460, 91), (Level::Normal, true));
+    assert_eq!(disk(1000, 90), (Level::Normal, true));
+    // Large disks pass through pressure before anything critical stops running work.
+    assert_eq!(disk(1000, 42), (Level::Normal, false));
+    assert_eq!(disk(1000, 39), (Level::Pressure, false));
+    assert_eq!(disk(1000, 29), (Level::Critical, false));
+    // Smaller disks keep their previous limits.
+    assert_eq!(disk(200, 39), (Level::Pressure, false));
+    assert_eq!(disk(100, 40), (Level::Normal, true));
+    assert_eq!(disk(100, 29), (Level::Pressure, false));
+    assert_eq!(disk(100, 20), (Level::Critical, false));
+}
+
+#[test]
+fn deferrals_name_the_resource_without_volatile_measurements() {
+    let config = Config::default();
+    let request = Reservation::new(&config, 50);
+    let message = |view: &Report, used: Budget| view.admit(used, request).unwrap_err().message;
+    let pressured = |cpu: f64, free: u64| {
+        let mut sample = healthy(0);
+        sample.host_cpu_used_percent = Some(cpu);
+        sample.state_filesystem.as_mut().unwrap().available_bytes = free;
+        Report::evaluate(sample, None, &config)
+    };
+    let view = pressured(92.0, 25 * GB);
+    let first = message(&view, Budget::default());
+    assert!(
+        first.contains("CPU (throttled), storage (pressure)."),
+        "{first}"
+    );
+    assert!(!first.contains("memory"));
+    assert_eq!(first, message(&pressured(93.0, 24 * GB), Budget::default()));
+
+    let cooling = Report::evaluate(healthy(3_000), Some(&view), &config);
+    assert!(message(&cooling, Budget::default()).contains("cooldown"));
+
+    let used = Budget {
+        workloads: 4,
+        memory_bytes: 6_000 * MIB,
+        ..Budget::default()
+    };
+    let full = message(&Report::evaluate(healthy(0), None, &config), used);
+    assert!(
+        full.contains("available: workload slots, memory."),
+        "{full}"
+    );
+}

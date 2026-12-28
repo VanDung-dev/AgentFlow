@@ -250,3 +250,54 @@ fn unrecognized_test_reports_are_retained_with_explicit_missing_summary() {
             .is_err()
     );
 }
+
+#[test]
+fn only_a_finished_passing_run_with_intact_evidence_verifies_a_commit() {
+    let mut fixture = Fixture::new();
+    let revision = "a".repeat(40);
+    for phase in ["build", "test"] {
+        fixture
+            .store
+            .log(&mut fixture.registry, phase, &Fixture::capture())
+            .unwrap();
+    }
+    let manifest = serde_json::to_vec(&json!({"session_id":fixture.store.session,"run":{"run_id":fixture.run,"source_commit":revision},"files":fixture.store.files()})).unwrap();
+    fixture
+        .store
+        .publish(
+            &mut fixture.registry,
+            Publication {
+                kind: "manifest".into(),
+                name: "manifest.json".into(),
+                format: "application/json",
+                bytes: manifest,
+                required: true,
+                truncated: false,
+                detail: None,
+            },
+        )
+        .unwrap();
+    let mut verify = |sql: &str| {
+        fixture.registry.connection().execute_batch(sql).unwrap();
+        verified_run(&fixture.config, &revision).map_err(|error| error.code)
+    };
+    let blocked = Err(ErrorCode::GateBlocked);
+    assert_eq!(
+        verify(&format!("UPDATE runs SET revision='{revision}'")),
+        blocked
+    );
+    let build = "INSERT INTO evidence SELECT id,'build','{\"status\":\"passed\"}' FROM runs";
+    assert_eq!(verify(build), blocked);
+    let test = "INSERT INTO evidence SELECT id,'test','{\"status\":\"failed\"}' FROM runs";
+    assert_eq!(verify(test), blocked);
+    let passed = "UPDATE evidence SET result='{\"status\":\"passed\"}'";
+    assert_eq!(verify(passed), blocked);
+    assert_eq!(verify("UPDATE runs SET state='finished'"), Ok(fixture.run));
+    assert_eq!(
+        verified_run(&fixture.config, "abc").unwrap_err().code,
+        ErrorCode::InvalidArguments
+    );
+    let log = fixture.store.directory.join("test.log");
+    fs::write(fixture.store.root.join(log), "tampered").unwrap();
+    assert_eq!(verify(""), blocked);
+}
