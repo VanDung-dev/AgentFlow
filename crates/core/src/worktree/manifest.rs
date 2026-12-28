@@ -84,11 +84,7 @@ pub(crate) fn read_session(manifest: &Path, config: Option<&Config>) -> Result<S
                     origin.pinned_base != session.base_commit
                 }
         })
-        || !matches!(session.base_commit.len(), 40 | 64)
-        || !session
-            .base_commit
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || !crate::foundation::digest::valid_revision(&session.base_commit)
         || !(1..=usize::from(MAX_WORKTREES_PER_REQUEST)).contains(&session.worktrees.len())
         || session.worktrees.iter().any(|worker| {
             !(worker_id(&worker.worker_id)
