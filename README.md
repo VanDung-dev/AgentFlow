@@ -141,7 +141,7 @@ Run every command from the same directory, normally the repository root. Add `--
 | `agentflow worktree create --count 3` | Create one worktree and branch per worker |
 | `agentflow run --manifest <path> --worker worker-01` | Build and test that worker's commit |
 | `agentflow evidence show --run <id>` | Show a run's result and where its logs are |
-| `agentflow evidence verify --revision <commit>` | Succeed only if that exact commit passed and its evidence is intact |
+| `agentflow evidence verify --revision <commit>` | Succeed only if that exact commit passed, no test script still fails on it, and its evidence is intact |
 | `agentflow guard install` | Install the merge check |
 | `agentflow status` | Show reservations and the last resource sample |
 | `agentflow recover`, `agentflow gc --run <id>` | Preview cleanup; add `--apply` to do it |
