@@ -335,15 +335,8 @@ fn rejects_redirected_manifest_and_sqlite_sidecar_without_touching_target() {
     assert_eq!(fs::read(&fixture.manifest).unwrap(), contents);
 }
 
-#[test]
-fn unavailable_engine_keeps_an_unverified_reservation() {
-    let fixture = Fixture::new(1, true);
-    let missing = format!(
-        "unix://{}",
-        fixture.root.path().join("missing.sock").display()
-    );
-    let preview = report(fixture.recover().env("DOCKER_HOST", &missing), 1);
-    assert_eq!(preview["docker"]["error"]["code"], "docker_unavailable");
+/// Register a run that recorded a container intent without a Docker object ID.
+fn planned_run(fixture: &Fixture) -> (Connection, String) {
     let db = fixture.db();
     let id = uuid::Uuid::new_v4().to_string();
     db.execute(
@@ -374,6 +367,19 @@ fn unavailable_engine_keeps_an_unverified_reservation() {
         VALUES (?1,'fixture-engine','fixture',?2,'worker-01',?3,'','','{}','build.sh','test.sh','running')", params![id, fixture.id, fixture.base]).unwrap();
     db.execute("INSERT INTO resources(run,role,kind,name,state) VALUES (?1,'build','container','fixture-build','planned')", [&id]).unwrap();
     db.execute("INSERT INTO reservations(run,priority,cpu_millis,memory_bytes,storage_bytes) VALUES (?1,50,250,134217728,0)", [&id]).unwrap();
+    (db, id)
+}
+
+#[test]
+fn unavailable_engine_keeps_an_unverified_reservation() {
+    let fixture = Fixture::new(1, true);
+    let missing = format!(
+        "unix://{}",
+        fixture.root.path().join("missing.sock").display()
+    );
+    let preview = report(fixture.recover().env("DOCKER_HOST", &missing), 1);
+    assert_eq!(preview["docker"]["error"]["code"], "docker_unavailable");
+    let (db, id) = planned_run(&fixture);
     let result = report(
         fixture
             .recover()
@@ -398,6 +404,55 @@ fn unavailable_engine_keeps_an_unverified_reservation() {
         )
         .unwrap()
     );
+}
+
+#[test]
+fn a_container_that_was_never_created_releases_its_reservation_after_a_grace_period() {
+    let fixture = Fixture::new(1, true);
+    let bin = fixture.root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let engine = json!({"ID": "fixture-engine", "OSType": "linux", "Architecture": "aarch64",
+        "NCPU": 8, "MemTotal": 8_589_934_592_u64, "MemoryLimit": true, "SwapLimit": true,
+        "CpuCfsPeriod": true, "CpuCfsQuota": true, "PidsLimit": true, "ServerVersion": "fixture"});
+    let program = bin.join("docker");
+    fs::write(
+        &program,
+        format!("#!/bin/sh\ncase \"$*\" in\n*' info '*) echo '{engine}' ;;\n*' inspect '*) exit 1 ;;\n*' ls '*) ;;\n*) exit 42 ;;\nesac\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    // Unix socket paths are short, so keep this one outside the nested fixture.
+    let sockets = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = sockets.path().join("docker.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let recover = || {
+        let mut command = fixture.recover();
+        command
+            .env("PATH", &path)
+            .env("DOCKER_HOST", format!("unix://{}", socket.display()))
+            .arg("--apply");
+        command
+    };
+    report(&mut recover(), 0);
+    let (db, id) = planned_run(&fixture);
+    let action = |result: &Value| result["docker"]["runs"][0]["resources"][0]["action"].clone();
+    let reserved = || report(fixture.cli().arg("status"), 0)["reserved"]["workloads"].clone();
+
+    // The Engine could still be finishing the request.
+    assert_eq!(action(&report(&mut recover(), 1)), "deferred");
+    assert_eq!(reserved(), 1);
+
+    db.execute(
+        "UPDATE runs SET finished_at=finished_at-600 WHERE id=?1",
+        [&id],
+    )
+    .unwrap();
+    assert_eq!(action(&report(&mut recover(), 0)), "absent");
+    assert_eq!(reserved(), 0);
 }
 
 fn docker() -> Command {

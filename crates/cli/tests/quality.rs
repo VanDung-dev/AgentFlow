@@ -258,6 +258,117 @@ fn quality_requires_explicit_policy() {
 }
 
 #[test]
+fn local_policy_is_discovered_from_invocation_directory() {
+    let fixture = Fixture::new(&format!("sha256:{}", "a".repeat(64)));
+    fs::copy(&fixture.config, fixture.repo.join(".agentflow.toml")).unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_agentflow"));
+    if std::env::var_os("DOCKER_CONFIG").is_none()
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        cli.env("DOCKER_CONFIG", PathBuf::from(home).join(".docker"));
+    }
+    cli.current_dir(&fixture.repo)
+        .env("HOME", fixture.root.join("home"))
+        .args(["--json", "quality", "--manifest", &fixture.manifest, "init"]);
+    assert_eq!(json(&mut cli, 0)["session"], fixture.session_id);
+}
+
+#[test]
+#[ignore = "requires Docker and AGENTFLOW_LIVE_BASE, with local disposable SSH signing keys"]
+fn verified_proposal_applies_to_a_clean_target_checkout() {
+    let base =
+        std::env::var("AGENTFLOW_LIVE_BASE").expect("provide a preloaded immutable Linux image ID");
+    let fixture = Fixture::new(&base);
+    let public_key = |name: &str| {
+        fs::read_to_string(fixture.root.join(format!("{name}.pub")))
+            .unwrap()
+            .split_ascii_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    fs::write(
+        &fixture.config,
+        format!(
+            "[execution]\ncpu_millis=250\nmemory_mib=128\npids=32\ntimeout_seconds=10\n\
+             [quality]\nbase_image='{base}'\nbuild_script='ci/build.sh'\nunit_script='ci/unit.sh'\n\
+             [quality.reviewers.reviewer]\npublic_key='{}'\n\
+             [quality.approvers.approver]\npublic_key='{}'\n",
+            public_key("reviewer"),
+            public_key("approver"),
+        ),
+    )
+    .unwrap();
+    json(&mut fixture.quality("init"), 0);
+
+    let one = &fixture.workers[0];
+    fs::write(one.join("common.txt"), "one\n").unwrap();
+    git(one, &["add", "common.txt"]);
+    git(one, &["commit", "-qm", "worker change"]);
+    json(fixture.quality("check").args(["--subject", "worker-01"]), 0);
+    let (review, proof) = fixture.sign("worker-01", "review", "reviewer", false);
+    assert_eq!(
+        json(&mut fixture.record(&review, &proof), 0)["eligible"],
+        true
+    );
+    let candidate = json(
+        fixture
+            .integration("prepare")
+            .args(["--worker", "worker-01"]),
+        0,
+    );
+    let id = candidate["id"].as_str().unwrap();
+    let report = json(fixture.quality("check").args(["--subject", id]), 0);
+    for name in ["build", "unit_test", "integration", "regression"] {
+        assert_eq!(gate(&report, name)["status"], "passed", "{name}");
+    }
+    assert_eq!(
+        gate(&report, "integration")["execution_run"],
+        gate(&report, "unit_test")["execution_run"]
+    );
+    let (review, proof) = fixture.sign(id, "review", "reviewer", false);
+    json(&mut fixture.record(&review, &proof), 0);
+    let (approval, proof) = fixture.sign(id, "approval", "approver", false);
+    assert_eq!(
+        json(&mut fixture.record(&approval, &proof), 0)["eligible"],
+        true
+    );
+    let proposal = json(fixture.integration("proposal").args(["--candidate", id]), 0);
+    assert_eq!(
+        git(&fixture.repo, &["rev-parse", "HEAD"]),
+        fixture.parent_head
+    );
+
+    fs::write(fixture.repo.join("untracked.txt"), "keep me\n").unwrap();
+    error(
+        fixture.integration("apply").args(["--candidate", id]),
+        "dirty_repository",
+    );
+    fs::remove_file(fixture.repo.join("untracked.txt")).unwrap();
+    let applied = json(fixture.integration("apply").args(["--candidate", id]), 0);
+    assert_eq!(applied["branch"], "primary");
+    assert_eq!(applied["previous_revision"], fixture.parent_head);
+    assert_eq!(applied["revision"], proposal["candidate"]["revision"]);
+    assert_eq!(
+        git(&fixture.repo, &["rev-parse", "HEAD"]),
+        proposal["candidate"]["revision"].as_str().unwrap()
+    );
+    assert_eq!(git(&fixture.repo, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("common.txt")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        json(fixture.integration("proposal").args(["--candidate", id]), 0)["candidate"],
+        proposal["candidate"]
+    );
+    error(
+        fixture.integration("apply").args(["--candidate", id]),
+        "gate_blocked",
+    );
+}
+
+#[test]
 #[ignore = "requires Docker and AGENTFLOW_LIVE_BASE, with local disposable SSH signing keys"]
 fn verified_integration_requires_current_signed_gates_and_rebuilds_after_conflict() {
     let base =
@@ -533,7 +644,7 @@ fn verified_integration_requires_current_signed_gates_and_rebuilds_after_conflic
         0,
     );
     let failed = json(fixture.quality("check").args(["--subject", bad_id]), 1);
-    assert_eq!(gate(&failed, "integration")["status"], "passed");
+    assert_eq!(gate(&failed, "integration")["status"], "passed", "{failed}");
     assert_eq!(gate(&failed, "regression")["status"], "failed");
     assert_eq!(gate(&failed, "regression")["exit_code"], 1);
     error(
@@ -1063,6 +1174,10 @@ fn goal_requires_all_current_proposals_and_explicit_acceptance_across_sessions()
         1,
     );
     assert_eq!(pending["goal"]["status"], "active");
+    // Applying the verified candidate moves its target and must not block completion.
+    let applied = refreshed["revision"].as_str().unwrap();
+    assert_ne!(applied, advanced);
+    git(&fixture.repo, &["branch", "-f", "release", applied]);
     let completed = json(
         fixture.cli().args([
             "goal", "complete", "--id", goal_id, "--accept", "1", "--accept", "2",
