@@ -70,8 +70,13 @@ impl DockerCli {
             executable: process::executable("docker")?,
             deadline,
         };
-        let context = line(cli.query(&["context", "show"]).await);
-        let endpoint = cli.endpoint(&context).await.ok()?;
+        let endpoint = match Self::configured_host() {
+            Some(host) => host.ok()?,
+            None => {
+                let context = line(cli.query(&["context", "show"]).await);
+                cli.endpoint(&context).await.ok()?
+            }
+        };
         local_socket(&endpoint).then_some((cli.executable, endpoint))
     }
     async fn query(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
@@ -103,13 +108,19 @@ impl DockerCli {
         process::capture(command, self.deadline).await
     }
 
+    fn configured_host() -> Option<Result<String, &'static str>> {
+        if nonempty_env("DOCKER_CONTEXT").is_some() {
+            return None;
+        }
+        nonempty_env("DOCKER_HOST").map(|host| {
+            host.into_string()
+                .map_err(|_| "Configured Docker endpoint is not valid UTF-8.")
+        })
+    }
+
     async fn endpoint(&self, context: &Observation<String>) -> Result<String, &'static str> {
-        if nonempty_env("DOCKER_CONTEXT").is_none()
-            && let Some(host) = nonempty_env("DOCKER_HOST")
-        {
-            return host
-                .into_string()
-                .map_err(|_| "Configured Docker endpoint is not valid UTF-8.");
+        if let Some(host) = Self::configured_host() {
+            return host;
         }
         let context = context.as_value().ok_or("Docker context is unavailable.")?;
         let output = self

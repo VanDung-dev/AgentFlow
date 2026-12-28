@@ -88,7 +88,7 @@ pub(crate) fn fs_measurement(path: &Path) -> Option<Filesystem> {
     let capacity_bytes = bytes(info.f_blocks)?;
     let available_bytes = bytes(info.f_bavail)?;
     let used_bytes = capacity_bytes.checked_sub(bytes(info.f_bfree)?)?;
-    (capacity_bytes > 0 && available_bytes <= capacity_bytes).then(|| Filesystem {
+    (capacity_bytes > 0 && available_bytes <= capacity_bytes).then_some(Filesystem {
         capacity_bytes,
         available_bytes,
         used_percent: used_bytes as f64 * 100.0 / capacity_bytes as f64,
