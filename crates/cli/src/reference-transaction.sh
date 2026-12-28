@@ -15,7 +15,9 @@ while read -r _ new ref; do
         *) continue ;;
     esac
     old=$(git rev-parse --verify --quiet "$ref")
-    for tip in $(git for-each-ref --format='%(objectname)' --merged "$new" ${old:+--no-merged "$old"} refs/heads/agentflow/ | sort -u); do
+    for branch in $(git for-each-ref --format='%(objectname)' ${old:+--no-merged "$old"} refs/heads/agentflow/ | sort -u); do
+        # The newest commit of the branch that would enter: its tip, or an earlier one merged by hash.
+        tip=$(git merge-base "$new" "$branch") || continue
         # A worker without commits still points at history another branch already has.
         git for-each-ref --contains "$tip" --format='%(refname)' refs/heads refs/remotes | grep -qv /agentflow/ && continue
         (

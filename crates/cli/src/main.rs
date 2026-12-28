@@ -848,6 +848,9 @@ async fn run_when_admitted(
     request: execution::RunRequest<'_>,
 ) -> Result<execution::RunReport> {
     let started = Instant::now();
+    // One listener for the whole wait: Tokio keeps the signal, so an interrupt during an attempt is not lost.
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
     loop {
         match execution::run(config, request).await {
             Err(error) if error.code == ErrorCode::ResourceDeferred && started.elapsed() < wait => {
@@ -855,7 +858,7 @@ async fn run_when_admitted(
             result => return result,
         }
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut interrupt => {
                 return Err(Error::new(ErrorCode::Cancelled, "Stopped waiting for resources."));
             }
             () = tokio::time::sleep(Duration::from_secs(config.resources.monitor_interval_seconds)) => {}

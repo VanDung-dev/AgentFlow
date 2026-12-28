@@ -125,6 +125,12 @@ fn guard_refuses_unvalidated_workers_and_leaves_other_git_work_alone() {
         assert_eq!(fixture.head(), base);
     }
 
+    // The branch has moved on, but its earlier commit is still an unvalidated worker commit.
+    commit(&path, "later");
+    let refused = git(repo, &["merge", "--ff-only", &tip], 128);
+    assert!(refused.contains(&tip), "{refused}");
+    assert_eq!(fixture.head(), base);
+
     // Ordinary commits, branches and merges pass, including one that brings in the
     // base commit of a worker without commits of its own.
     git(repo, &["checkout", "-q", "--orphan", "other"], 0);
