@@ -59,6 +59,22 @@ impl Pressure {
             .max(self.telemetry)
     }
 
+    /// Name the pressured resources without measurements: the coordinator records a new
+    /// event whenever this text changes.
+    fn describe(self) -> String {
+        [
+            ("CPU", self.cpu),
+            ("memory", self.memory),
+            ("storage", self.storage),
+            ("missing measurements", self.telemetry),
+        ]
+        .into_iter()
+        .filter(|(_, level)| *level != Level::Normal)
+        .map(|(name, level)| format!("{name} ({})", format!("{level:?}").to_lowercase()))
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+
     pub(crate) fn critical_axis(self) -> &'static str {
         if self.storage == Level::Critical {
             "storage"
@@ -206,9 +222,8 @@ impl Sample {
         .into_iter()
         .flatten()
         {
-            level = level.max(storage_level(
-                disk.used_percent,
-                disk.available_bytes,
+            level = level.max(filesystem_level(
+                disk,
                 floor,
                 policy.soft_limit_percent,
                 policy.hard_limit_percent,
@@ -220,13 +235,13 @@ impl Sample {
             };
             let max = u64::from(max) * GB;
             let percent = 100.0 * used as f64 / max as f64;
-            level = level.max(storage_level(
-                percent,
-                max.saturating_sub(used),
-                0,
-                policy.soft_limit_percent,
-                policy.hard_limit_percent,
-            ));
+            level = level.max(if percent >= f64::from(policy.hard_limit_percent) {
+                Level::Critical
+            } else if percent >= f64::from(policy.soft_limit_percent) {
+                Level::Pressure
+            } else {
+                Level::Normal
+            });
         }
         level
     }
@@ -295,11 +310,12 @@ impl Sample {
             && cpu.is_some_and(|value| value <= f64::from(r.cpu_soft_percent.saturating_sub(4)))
             && available.is_some_and(|mem| mem >= f64::from(r.memory_soft_percent) + 3.0)
             && self.filesystems(config).is_some_and(|mut filesystems| {
+                let ample = u64::from(config.storage.minimum_free_space_gb) * GB * 2;
                 filesystems.all(|disk| {
-                    disk.used_percent
-                        <= f64::from(config.storage.soft_limit_percent.saturating_sub(3))
-                        && disk.available_bytes
-                            >= u64::from(config.storage.minimum_free_space_gb) * GB * 2
+                    disk.available_bytes >= ample + ample / 8
+                        || disk.available_bytes >= ample
+                            && disk.used_percent
+                                <= f64::from(config.storage.soft_limit_percent.saturating_sub(3))
                 })
             });
         (result, clear)
@@ -369,10 +385,14 @@ fn upper(value: f64, [soft, throttle, hard]: [u32; 3]) -> Level {
     }
 }
 
-fn storage_level(percent: f64, available: u64, floor: u64, soft: u32, hard: u32) -> Level {
-    if percent >= f64::from(hard) || available <= floor {
+/// A large disk can be 80% full with plenty of room, so a percentage counts only once
+/// free space is also near the floor.
+fn filesystem_level(disk: &Filesystem, floor: u64, soft: u32, hard: u32) -> Level {
+    let free = disk.available_bytes;
+    let scarce = free < floor.saturating_mul(3) / 2;
+    if free <= floor || (scarce && disk.used_percent >= f64::from(hard)) {
         Level::Critical
-    } else if percent >= f64::from(soft) || available < floor.saturating_mul(3) / 2 {
+    } else if scarce || (free < floor.saturating_mul(2) && disk.used_percent >= f64::from(soft)) {
         Level::Pressure
     } else {
         Level::Normal
@@ -469,24 +489,48 @@ impl Report {
         }
     }
 
+    /// Pressure has cleared, but the cooldown needs more consecutive samples to end.
+    pub(crate) fn cooling_down(&self) -> bool {
+        self.capacity.workloads == 0 && self.clear_since_ms.is_some()
+    }
+
     pub(crate) fn admit(&self, used: Budget, request: Reservation) -> Result<()> {
         let cap = self.capacity;
         if cap.workloads == 0 {
-            return Err(deferred(format!(
-                "Execution deferred under {:?} resource pressure.",
-                self.state
-            )));
+            return Err(deferred(if self.pressure.level() == Level::Normal {
+                "Execution deferred until readings stay clear through the resource cooldown.".into()
+            } else {
+                format!(
+                    "Execution deferred under resource pressure: {}. Run `agentflow status --json` for the measurements.",
+                    self.pressure.describe()
+                )
+            }));
         }
-        if used.workloads >= cap.workloads
-            || used.cpu_millis.saturating_add(request.cpu_millis) > cap.cpu_millis
-            || used.memory_bytes.saturating_add(request.memory_bytes) > cap.memory_bytes
-            || used.storage_bytes.saturating_add(request.storage_bytes) > cap.storage_bytes
-        {
-            return Err(deferred(
-                "Execution deferred because the current CPU, memory, storage, or concurrency budget is reserved or unavailable.",
-            ));
+        let short = [
+            ("workload slots", used.workloads >= cap.workloads),
+            (
+                "CPU",
+                used.cpu_millis.saturating_add(request.cpu_millis) > cap.cpu_millis,
+            ),
+            (
+                "memory",
+                used.memory_bytes.saturating_add(request.memory_bytes) > cap.memory_bytes,
+            ),
+            (
+                "storage",
+                used.storage_bytes.saturating_add(request.storage_bytes) > cap.storage_bytes,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, exceeded)| exceeded.then_some(name))
+        .collect::<Vec<_>>();
+        if short.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        Err(deferred(format!(
+            "Execution deferred because this run needs more than is currently available: {}. Run `agentflow status --json` for the measurements.",
+            short.join(", ")
+        )))
     }
 }
 

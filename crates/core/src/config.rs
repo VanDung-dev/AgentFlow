@@ -4,7 +4,7 @@ pub mod provider;
 pub mod quality;
 
 use std::{
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -14,6 +14,7 @@ use serde::Deserialize;
 use crate::error::{Error, ErrorCode, Result};
 
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
+pub const LOCAL_POLICY_FILE: &str = ".agentflow.toml";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -31,6 +32,16 @@ pub struct Config {
     pub providers: ProviderPolicy,
     pub quality: Option<quality::Policy>,
     pub recovery: RecoveryPolicy,
+    pub validation: ValidationDefaults,
+}
+
+/// Values `agentflow run` uses when the matching argument is omitted.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ValidationDefaults {
+    pub base_image: Option<String>,
+    pub build_script: Option<String>,
+    pub test_script: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -317,6 +328,26 @@ impl Config {
             ));
         }
         Self::parse(&input)
+    }
+
+    /// Load an explicit policy file, or discover `.agentflow.toml` in the invocation directory.
+    pub fn load_local(path: Option<&Path>, invocation: &Path) -> Result<Self> {
+        if let Some(path) = path {
+            return Self::load(Some(path));
+        }
+        let local = invocation.join(LOCAL_POLICY_FILE);
+        match std::fs::symlink_metadata(&local) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(info) if info.file_type().is_file() => Self::load(Some(&local)),
+            Ok(_) => Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "The local .agentflow.toml policy must be a regular file, not a symlink or directory.",
+            )),
+            Err(_) => Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "The local .agentflow.toml policy is inaccessible.",
+            )),
+        }
     }
 
     pub fn parse(input: &str) -> Result<Self> {

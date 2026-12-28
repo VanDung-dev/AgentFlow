@@ -33,6 +33,57 @@ pub(crate) async fn capture(mut command: Command, deadline: Duration) -> Result<
     output(&mut command, deadline, OUTPUT_LIMIT, None).await
 }
 
+/// Stream bounded stdout into a regular file without buffering the whole
+/// payload in memory. The file is returned rewound for immediate reading.
+pub(crate) async fn output_to_file(
+    command: &mut Command,
+    deadline: Duration,
+    limit: u64,
+    file: std::fs::File,
+) -> Result<std::fs::File, Failure> {
+    use std::io::{Seek, SeekFrom};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|_| Failure::Io)?;
+    let mut stream = child.stdout.take().ok_or(Failure::Io)?;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut written = 0_u64;
+    let completed: Result<ExitStatus, Failure> = timeout(deadline, async {
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = stream.read(&mut buffer).await.map_err(|_| Failure::Io)?;
+            if read == 0 {
+                break;
+            }
+            written = written
+                .checked_add(read as u64)
+                .ok_or(Failure::OutputLimit)?;
+            if written > limit {
+                return Err(Failure::OutputLimit);
+            }
+            file.write_all(&buffer[..read])
+                .await
+                .map_err(|_| Failure::Io)?;
+        }
+        file.flush().await.map_err(|_| Failure::Io)?;
+        child.wait().await.map_err(|_| Failure::Io)
+    })
+    .await
+    .map_err(|_| Failure::Timeout)?;
+    let status = completed?;
+    if !status.success() {
+        return Err(Failure::Exit(status.code()));
+    }
+    let mut file = file.into_std().await;
+    file.seek(SeekFrom::Start(0)).map_err(|_| Failure::Io)?;
+    Ok(file)
+}
+
 pub(crate) async fn output(
     command: &mut Command,
     deadline: Duration,

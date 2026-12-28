@@ -6,6 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+pub(crate) use crate::foundation::digest::valid_revision;
 use crate::{
     error::{Error, ErrorCode, Result},
     observation::Observation,
@@ -76,12 +77,6 @@ impl Provenance {
     }
 }
 
-pub(crate) fn valid_revision(value: &str) -> bool {
-    matches!(value.len(), 40 | 64)
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 fn valid_branch(branch: &str) -> bool {
     !branch.is_empty()
         && !branch.starts_with('-')
@@ -106,10 +101,15 @@ pub(crate) struct Git {
 }
 
 impl Git {
-    pub(crate) async fn archive(&self, commit: &str, limit: u64) -> Result<Vec<u8>> {
+    pub(crate) async fn archive_to(
+        &self,
+        commit: &str,
+        limit: u64,
+        file: std::fs::File,
+    ) -> Result<std::fs::File> {
         let mut command = self.command();
         command.args(["archive", "--format=tar", commit, "--"]);
-        process::output(&mut command, self.deadline, limit, None)
+        process::output_to_file(&mut command, self.deadline, limit, file)
             .await
             .map_err(|error| Error::new(ErrorCode::GitFailed, error.reason()))
     }
@@ -242,11 +242,7 @@ impl Git {
             .await?;
         let commit = process::single_line(&commit)
             .map_err(|_| unsupported("Git returned an invalid commit object."))?;
-        if !matches!(commit.len(), 40 | 64)
-            || !commit
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
+        if !valid_revision(commit) {
             return Err(unsupported("Git returned an invalid commit object."));
         }
         record_intent(commit)?;
@@ -663,11 +659,7 @@ impl Git {
             .await?;
         let revision = process::single_line(&result)
             .map_err(|_| unsupported("Git returned an invalid target revision."))?;
-        if !matches!(revision.len(), 40 | 64)
-            || !revision
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
+        if !valid_revision(revision) {
             return Err(unsupported("Git returned an invalid target revision."));
         }
         Ok(Target {
@@ -681,6 +673,101 @@ impl Git {
             return Err(Error::new(
                 ErrorCode::GateBlocked,
                 "The intended target branch moved or is unavailable. Prepare a new integration candidate with an explicitly selected target and revalidate it.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Accept a target that already contains the verified revision, as it does after `integrate apply`.
+    pub(crate) async fn verify_target_or_applied(
+        &self,
+        selected: &Target,
+        revision: &str,
+    ) -> Result<()> {
+        if let Ok(current) = self.target(&selected.branch).await
+            && self.is_ancestor(revision, &current.revision).await?
+        {
+            return Ok(());
+        }
+        self.verify_target(selected).await
+    }
+
+    pub(crate) async fn current_branch(&self) -> Result<Option<String>> {
+        match self
+            .run(
+                &["symbolic-ref", "--quiet", "HEAD"],
+                "attached branch verification",
+            )
+            .await
+        {
+            Ok(output) => {
+                let reference = process::single_line(&output)
+                    .map_err(|_| unsupported("Git returned an invalid branch reference."))?;
+                Ok(reference.strip_prefix("refs/heads/").map(str::to_owned))
+            }
+            Err(error) if error.tool_exit_code == Some(1) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn fast_forward(
+        &self,
+        branch: &str,
+        expected: &str,
+        revision: &str,
+    ) -> Result<()> {
+        if !valid_branch(branch) || !valid_revision(expected) || !valid_revision(revision) {
+            return Err(Error::new(
+                ErrorCode::InvalidArguments,
+                "Fast-forward requires a local branch and full source revisions.",
+            ));
+        }
+        if self.current_branch().await?.as_deref() != Some(branch)
+            || self.head().await? != expected
+            || self.target(branch).await?
+                != (Target {
+                    branch: branch.into(),
+                    revision: expected.into(),
+                })
+        {
+            return Err(Error::new(
+                ErrorCode::GateBlocked,
+                "The target checkout is not attached to the recorded target branch and revision.",
+            ));
+        }
+        if self.status().await?.has_changes
+            || self.merge_head().await?.is_some()
+            || self.has_recovery_markers().await?
+        {
+            return Err(Error::new(
+                ErrorCode::DirtyRepository,
+                "The target checkout must be clean with no pending Git operation before applying.",
+            ));
+        }
+        if !self.is_ancestor(expected, revision).await? {
+            return Err(Error::new(
+                ErrorCode::GateBlocked,
+                "The verified candidate cannot be fast-forwarded onto the target branch.",
+            ));
+        }
+        let mut command = self.without_filters().await?;
+        // Status hides ignored files, and Git would otherwise replace them silently.
+        command.args([
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--no-edit",
+            "--no-stat",
+            revision,
+        ]);
+        self.capture(command, "target fast-forward").await?;
+        if self.head().await? != revision
+            || self.current_branch().await?.as_deref() != Some(branch)
+            || self.status().await?.has_changes
+        {
+            return Err(Error::new(
+                ErrorCode::GitFailed,
+                "The target fast-forward did not finish cleanly.",
             ));
         }
         Ok(())
