@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     config::Config,
     error::{Error, ErrorCode, Result},
-    foundation::digest::sha256,
+    foundation::digest::{sha256, valid_revision},
     project,
     resources::now_ms,
     runtime::{database::Registry, run_record::RunReport},
@@ -593,6 +593,29 @@ pub(crate) fn save_plan(project: &project::Project, session: Uuid, bytes: &[u8])
         bytes.len() as u64,
     )?;
     Ok(())
+}
+
+/// The newest finished run that built and tested exactly this commit with intact evidence.
+pub fn verified_run(config: &Config, revision: &str) -> Result<Uuid> {
+    if !valid_revision(revision) {
+        return Err(Error::new(
+            ErrorCode::InvalidArguments,
+            "Pass the full commit ID, for example from git rev-parse.",
+        ));
+    }
+    let runs = Registry::open(config.execution.state_dir.as_deref(), false)?
+        .evidence_catalog()
+        .passed_runs(revision)?;
+    for run in runs {
+        let run = Uuid::parse_str(&run).map_err(|_| invalid("Invalid recorded run ID."))?;
+        if required_verified(config, run)? {
+            return Ok(run);
+        }
+    }
+    Err(Error::new(
+        ErrorCode::GateBlocked,
+        format!("No passing run with intact evidence is recorded for commit {revision}."),
+    ))
 }
 
 pub(crate) fn required_verified(config: &Config, run: Uuid) -> Result<bool> {

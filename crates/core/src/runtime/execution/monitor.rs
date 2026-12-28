@@ -21,8 +21,8 @@ pub(super) struct Monitor<'a> {
     state: PathBuf,
     workspace: PathBuf,
     temporary: PathBuf,
-    workspace_bytes: Option<u64>,
-    detailed_at: Option<Instant>,
+    pub(super) workspace_bytes: Option<u64>,
+    pub(super) detailed_at: Option<Instant>,
 }
 
 impl<'a> Monitor<'a> {
@@ -202,6 +202,19 @@ impl<'a> Monitor<'a> {
         }
         if report.pressure.storage >= Level::Pressure && self.config.storage.auto_cleanup {
             self.sweep(registry).await?;
+        }
+        Ok(report)
+    }
+
+    /// Sample through a cooldown. A command that samples once and exits would restart it on every retry.
+    pub async fn settled_admission_sample(&mut self, registry: &mut Registry) -> Result<Report> {
+        let period = Duration::from_secs(self.config.resources.monitor_interval_seconds);
+        let limit = Duration::from_secs(self.config.resources.cooldown_seconds) + period * 2;
+        let started = Instant::now();
+        let mut report = self.admission_sample(registry).await?;
+        while report.cooling_down() && started.elapsed() < limit {
+            tokio::time::sleep(period).await;
+            report = self.admission_sample(registry).await?;
         }
         Ok(report)
     }

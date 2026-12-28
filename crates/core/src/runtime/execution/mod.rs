@@ -5,7 +5,7 @@ pub(crate) mod snapshot;
 
 use std::{
     collections::HashSet,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -27,6 +27,7 @@ use self::{
 use crate::runtime::run_record::RunIdentity;
 pub use crate::runtime::run_record::{CleanupEntry, CleanupReport, Evidence, RunReport, Status};
 
+#[derive(Clone, Copy)]
 pub struct RunRequest<'a> {
     pub manifest: &'a Path,
     pub worker: &'a str,
@@ -45,21 +46,61 @@ pub fn status(config: &Config) -> Result<ResourceStatus> {
     Registry::open(config.execution.state_dir.as_deref(), false)?.status()
 }
 
-pub(crate) async fn check_environment(config: &Config, base_image: &str) -> Result<()> {
-    let docker = Docker::connect(config).await?;
-    docker.validate_limits(&config.execution)?;
-    docker.base(base_image).await
+/// Long-lived coordinator view of the execution environment. Keeping the
+/// Docker engine metadata and the detailed workspace scan cache across
+/// observation ticks avoids reconnecting and rescanning the workspace every
+/// monitor interval while the coordinator is otherwise idle.
+pub(crate) struct CoordinatorObserver<'a> {
+    config: &'a Config,
+    docker: Docker,
+    state: PathBuf,
+    workspace: PathBuf,
+    connected_at: Instant,
+    detailed_at: Option<Instant>,
+    workspace_bytes: Option<u64>,
 }
 
-/// Refresh the same admission state when an orchestration session has no
-/// active validation container. The coordinator still holds the host domain.
-pub(crate) async fn observe_idle(config: &Config, workspace: &Path) -> Result<()> {
-    let state = registry::state_path(config.execution.state_dir.as_deref())?;
-    let docker = Docker::connect(config).await?;
-    let mut registry = Registry::open(Some(&state), false)?;
-    let mut monitor = monitor::Monitor::new(config, &docker, &state, workspace);
-    monitor.admission_sample(&mut registry).await?;
-    Ok(())
+impl<'a> CoordinatorObserver<'a> {
+    pub(crate) async fn connect(config: &'a Config, workspace: &Path) -> Result<Self> {
+        let state = registry::state_path(config.execution.state_dir.as_deref())?;
+        let docker = Docker::connect(config).await?;
+        Ok(Self {
+            config,
+            docker,
+            state,
+            workspace: workspace.to_owned(),
+            connected_at: Instant::now(),
+            detailed_at: None,
+            workspace_bytes: None,
+        })
+    }
+
+    pub(crate) async fn check_environment(&self, base_image: &str) -> Result<()> {
+        self.docker.validate_limits(&self.config.execution)?;
+        self.docker.base(base_image).await
+    }
+
+    /// Refresh the same admission state when an orchestration session has no
+    /// active validation container. The coordinator still holds the host domain.
+    pub(crate) async fn observe_idle(&mut self) -> Result<()> {
+        let refresh = Duration::from_secs(self.config.resources.report_interval_seconds);
+        if self.connected_at.elapsed() >= refresh {
+            self.docker = Docker::connect(self.config).await?;
+            self.connected_at = Instant::now();
+        }
+        let mut registry = Registry::open(Some(&self.state), false)?;
+        let (detailed_at, workspace_bytes) = {
+            let mut monitor =
+                monitor::Monitor::new(self.config, &self.docker, &self.state, &self.workspace);
+            monitor.detailed_at = self.detailed_at;
+            monitor.workspace_bytes = self.workspace_bytes;
+            monitor.admission_sample(&mut registry).await?;
+            (monitor.detailed_at, monitor.workspace_bytes)
+        };
+        self.detailed_at = detailed_at;
+        self.workspace_bytes = workspace_bytes;
+        Ok(())
+    }
 }
 
 pub async fn run(config: &Config, request: RunRequest<'_>) -> Result<RunReport> {
@@ -146,7 +187,12 @@ pub(crate) async fn run_controlled(
         .await?;
     }
     let mut monitor = monitor::Monitor::new(config, &docker, &state, &source.workspace);
-    let initial = monitor.admission_sample(&mut registry).await?;
+    tokio::pin!(cancelled);
+    let initial = tokio::select! {
+        biased;
+        () = &mut cancelled => return Err(Error::new(ErrorCode::Cancelled, "Managed execution was cancelled.")),
+        report = monitor.settled_admission_sample(&mut registry) => report?,
+    };
     let running: HashSet<_> = docker.running_managed().await?.into_iter().collect();
     let candidates = registry.live_container_candidates(docker.engine_id())?;
     let known: HashSet<_> = candidates
@@ -246,7 +292,7 @@ pub(crate) async fn run_controlled(
             } else {
                 Error::new(ErrorCode::Io, "Could not install the managed execution interrupt handler.")
             }),
-            () = cancelled => Err(Error::new(ErrorCode::Cancelled, "Managed execution was cancelled.")),
+            () = &mut cancelled => Err(Error::new(ErrorCode::Cancelled, "Managed execution was cancelled.")),
             result = monitor.supervise(&mut supervisor, &identity, initial) => result,
             result = async {
                 let payload = snapshot::prepare(&source, scripts, config.git_timeout(),
@@ -733,6 +779,7 @@ async fn cleanup_resources(
             "Docker Engine does not match the registered execution.",
         ));
     }
+    let creation_settled = registry.creation_settled(run)?;
     let mut entries = Vec::new();
     for mut resource in registry.resources(run)? {
         let mut stopped = false;
@@ -785,7 +832,7 @@ async fn cleanup_resources(
                     }
                 }
             }
-            Ok(None) if resource.id.is_some() => "absent",
+            Ok(None) if resource.id.is_some() || creation_settled => "absent",
             Ok(None) => "deferred",
             _ => "unverified",
         };

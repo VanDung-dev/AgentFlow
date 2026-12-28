@@ -144,6 +144,15 @@ impl<'a> EvidenceCatalog<'a> {
             .map_err(sql)
     }
 
+    pub(crate) fn passed_runs(&self, revision: &str) -> Result<Vec<String>> {
+        let mut query=self.db.prepare("SELECT r.id FROM runs r WHERE r.revision=?1 AND r.state='finished' AND (SELECT count(*) FROM evidence e WHERE e.run=r.id AND e.phase IN ('build','test') AND json_extract(e.result,'$.status')='passed')=2 ORDER BY r.started_at DESC,r.id").map_err(sql)?;
+        query
+            .query_map([revision], |row| row.get(0))
+            .map_err(sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql)
+    }
+
     pub(crate) fn run(&self, run: Uuid) -> Result<RunRecord> {
         let id = run.to_string();
         let (session, worker, revision, state) = self

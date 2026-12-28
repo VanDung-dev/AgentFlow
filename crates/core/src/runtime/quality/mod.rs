@@ -23,7 +23,8 @@ use store::{Assessment, Store};
 
 pub use attest::NAMESPACE;
 pub use integration::{
-    prepare_integration, prepare_integration_for_target, proposal, resume_integration,
+    Application, apply_integration, prepare_integration, prepare_integration_for_target, proposal,
+    resume_integration,
 };
 pub use model::{
     Binding, Candidate, CandidateState, Gate, GateResult, Kind, Member, Outcome, Proposal, Report,
@@ -113,6 +114,10 @@ fn measured(
         Status::Skipped => (Outcome::Skipped, "The managed process did not run."),
         Status::Cancelled => (Outcome::Cancelled, "The managed process was cancelled."),
     };
+    let interrupted = run
+        .failure
+        .as_ref()
+        .filter(|_| !matches!(status, Outcome::Passed | Outcome::Failed));
     GateResult {
         gate,
         required,
@@ -125,7 +130,7 @@ fn measured(
         container_id: evidence.container_id.clone(),
         engine_version: Some(run.engine_version.clone()),
         engine_architecture: Some(run.engine_architecture.clone()),
-        reason: Some(reason.into()),
+        reason: Some(interrupted.map_or_else(|| reason.into(), |error| error.message.clone())),
     }
 }
 
@@ -234,11 +239,13 @@ impl<'a> Context<'a> {
             &self.policy.unit_script,
         )
         .await;
+        let mut prior_runs = Vec::new();
         match unit {
             Ok(run) => {
                 gates[Gate::Build as usize] = measured(Gate::Build, true, &run, &run.build, false);
                 gates[Gate::UnitTest as usize] =
                     measured(Gate::UnitTest, true, &run, &run.test, true);
+                prior_runs.push((self.policy.unit_script.clone(), run));
             }
             Err(error) => {
                 gates[Gate::Build as usize] = unable(Gate::Build, true, &error);
@@ -286,9 +293,15 @@ impl<'a> Context<'a> {
                     Outcome::Skipped,
                     "The source did not pass its managed build.",
                 )
+            } else if let Some(prior) = prior_runs.iter().find(|(name, _)| name == script) {
+                measured(gate, required, &prior.1, &prior.1.test, true)
             } else {
                 match execute(self.config, &subject.source, self.policy, script).await {
-                    Ok(run) => measured(gate, required, &run, &run.test, true),
+                    Ok(run) => {
+                        let result = measured(gate, required, &run, &run.test, true);
+                        prior_runs.push((script.to_owned(), run));
+                        result
+                    }
                     Err(error) => unable(gate, required, &error),
                 }
             };
@@ -395,9 +408,13 @@ impl<'a> Context<'a> {
                 ));
             }
             if let Some(target) = &origin.target {
-                Git::new(&self.source.repository, self.config.git_timeout())?
-                    .verify_target(target)
-                    .await?;
+                let git = Git::new(&self.source.repository, self.config.git_timeout())?;
+                if candidate.state == CandidateState::Merged {
+                    git.verify_target_or_applied(target, &candidate.revision)
+                        .await?;
+                } else {
+                    git.verify_target(target).await?;
+                }
             }
         }
         Ok(())
@@ -457,7 +474,7 @@ impl<'a> Context<'a> {
         let policy = config.quality.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::InvalidConfig,
-                "An explicit trusted [quality] policy is required.",
+                "An explicit trusted [quality] policy is required. Pass --config or place .agentflow.toml in the invocation directory.",
             )
         })?;
         policy.validate()?;

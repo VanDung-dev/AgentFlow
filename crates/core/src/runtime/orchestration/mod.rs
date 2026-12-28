@@ -242,7 +242,18 @@ pub async fn run_with_goal(
             "The provider authentication file must be outside all source workspaces.",
         ));
     }
-    if let Err(error) = execution::check_environment(config, &plan.validation.base_image).await {
+    let mut observer =
+        match execution::CoordinatorObserver::connect(config, &session.repository).await {
+            Ok(observer) => observer,
+            Err(error) => {
+                store.session_action("validation_environment_unavailable", &error.message)?;
+                return Err(error);
+            }
+        };
+    if let Err(error) = observer
+        .check_environment(&plan.validation.base_image)
+        .await
+    {
         store.session_action("validation_environment_unavailable", &error.message)?;
         return Err(error);
     }
@@ -260,10 +271,9 @@ pub async fn run_with_goal(
         manifest: &session.manifest,
         session: session.session_id,
         lease: &lease,
-        workspace: &session.repository,
         supervised,
     };
-    controller.coordinate(&mut store).await
+    controller.coordinate(&mut store, &mut observer).await
 }
 
 struct Controller<'a> {
@@ -273,7 +283,6 @@ struct Controller<'a> {
     manifest: &'a Path,
     session: Uuid,
     lease: &'a File,
-    workspace: &'a Path,
     supervised: bool,
 }
 
@@ -285,7 +294,11 @@ enum Progress {
 }
 
 impl Controller<'_> {
-    async fn coordinate(&self, store: &mut Store) -> Result<SessionStatus> {
+    async fn coordinate(
+        &self,
+        store: &mut Store,
+        observer: &mut execution::CoordinatorObserver<'_>,
+    ) -> Result<SessionStatus> {
         let released = Notify::new();
         let mut jobs = FuturesUnordered::new();
         let (shutdown, shutdown_requested) = watch::channel(false);
@@ -296,18 +309,19 @@ impl Controller<'_> {
             let mut interrupted = false;
             let bound = self.config.agents.max_workers + self.config.resources.max_workloads;
             let period = Duration::from_secs(self.config.resources.monitor_interval_seconds);
-            let initial = execution::observe_idle(self.config, self.workspace).await;
+            let initial = observer.observe_idle().await;
             let mut observation_failed = !record_observation(store, initial)?;
             let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Keep the in-progress sample across scheduler wakeups. Driving the
             // observation alongside jobs prevents slow probes from starving
             // provider I/O or validation cleanup at short monitor intervals.
-            let observations = futures_util::stream::unfold(interval, |mut ticks| async move {
-                ticks.tick().await;
-                let result = execution::observe_idle(self.config, self.workspace).await;
-                Some((result, ticks))
-            });
+            let observations =
+                futures_util::stream::unfold((interval, &mut *observer), |(mut ticks, observer)| async move {
+                    ticks.tick().await;
+                    let result = observer.observe_idle().await;
+                    Some((result, (ticks, observer)))
+                });
             tokio::pin!(observations);
             loop {
                 let report = store.report()?;

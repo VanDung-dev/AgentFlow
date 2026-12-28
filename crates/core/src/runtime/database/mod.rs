@@ -110,11 +110,19 @@ impl Registry {
             "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
         )
         .map_err(sql_error)?;
+        let version: u32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(sql_error)?;
+        if version == CURRENT_SCHEMA_VERSION {
+            bind_project(&db, &directory, create)?;
+            return Ok(Self {
+                db,
+                _lock: lock,
+                directory,
+            });
+        }
         let migration = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        let version: u32 = migration
-            .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(sql_error)?;
         match version {
             0 if create => {
@@ -189,33 +197,7 @@ impl Registry {
                 .execute_batch(include_str!("../tasks/inference.sql"))
                 .map_err(sql_error)?;
         }
-        if let Some(project) = crate::project_fs::read_binding(&directory)? {
-            let common_dir = utf8(&project.git_common_dir)?;
-            let id = project.project_id.to_string();
-            let existing: u32 = migration
-                .query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
-                .map_err(sql_error)?;
-            if existing == 0 && create {
-                migration
-                    .execute(
-                        "INSERT INTO projects VALUES (?1, ?2)",
-                        params![id, common_dir],
-                    )
-                    .map_err(sql_error)?;
-            } else if existing != 1
-                || !migration
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND git_common_dir=?2)",
-                        params![id, common_dir],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(sql_error)?
-            {
-                return Err(registry_error(
-                    "SQLite project identity differs from the local project binding.",
-                ));
-            }
-        }
+        bind_project(&migration, &directory, create)?;
         migration.commit().map_err(sql_error)?;
         Ok(Self {
             db,
@@ -625,6 +607,19 @@ impl Registry {
         .transpose()
     }
 
+    /// The Engine may finish a create request after its client has gone. Once a run
+    /// has been over for this long, a planned resource it does not list was never created.
+    pub(crate) fn creation_settled(&self, run: &RunIdentity) -> Result<bool> {
+        const GRACE_SECONDS: i64 = 120;
+        self.db
+            .query_row(
+                "SELECT state!='running' AND coalesce(finished_at<=unixepoch()-?2,0) FROM runs WHERE id=?1",
+                params![run.run, GRACE_SECONDS],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)
+    }
+
     pub fn release(&self, run: &RunIdentity) -> Result<()> {
         self.db.execute(
             "UPDATE reservations SET released_at=unixepoch() WHERE run=?1 AND released_at IS NULL
@@ -920,6 +915,39 @@ impl Registry {
         tx.commit().map_err(sql_error)?;
         Ok(())
     }
+}
+
+const CURRENT_SCHEMA_VERSION: u32 = 11;
+
+fn bind_project(db: &Connection, directory: &Path, create: bool) -> Result<()> {
+    let Some(project) = crate::project_fs::read_binding(directory)? else {
+        return Ok(());
+    };
+    let common_dir = utf8(&project.git_common_dir)?;
+    let id = project.project_id.to_string();
+    let existing: u32 = db
+        .query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
+        .map_err(sql_error)?;
+    if existing == 0 && create {
+        db.execute(
+            "INSERT INTO projects VALUES (?1, ?2)",
+            params![id, common_dir],
+        )
+        .map_err(sql_error)?;
+    } else if existing != 1
+        || !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND git_common_dir=?2)",
+                params![id, common_dir],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)?
+    {
+        return Err(registry_error(
+            "SQLite project identity differs from the local project binding.",
+        ));
+    }
+    Ok(())
 }
 
 fn totals(db: &Connection) -> Result<(Budget, u32)> {

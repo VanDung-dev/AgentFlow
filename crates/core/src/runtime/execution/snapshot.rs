@@ -1,13 +1,16 @@
 use std::{
     collections::HashSet,
     fs::File,
-    io::{Cursor, Read, Seek, Write},
+    io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     error::{Error, ErrorCode, Result},
+    foundation::digest::hex,
     git::Git,
     worktree::Source,
 };
@@ -30,7 +33,12 @@ pub(super) async fn prepare(
     limit: u64,
 ) -> Result<Payload> {
     let git = Git::new(&source.workspace, git_timeout)?;
-    let raw = git.archive(&source.revision, limit).await?;
+    let raw = match source.session.project.as_ref() {
+        Some(project) => tempfile::tempfile_in(project.temporary_root()),
+        None => tempfile::tempfile(),
+    }
+    .map_err(|_| invalid("Could not prepare the committed source snapshot."))?;
+    let raw = git.archive_to(&source.revision, limit, raw).await?;
     let directory = format!("af-src-{}", uuid::Uuid::new_v4().simple());
     let test_script_path = format!("/{directory}-test.sh");
     let (tar, digest, test_script_digest, build_script_digest) = package(
@@ -52,7 +60,7 @@ pub(super) async fn prepare(
 }
 
 fn package(
-    raw: Vec<u8>,
+    raw: File,
     directory: &str,
     test_script_path: &str,
     scripts: [&str; 2],
@@ -60,8 +68,13 @@ fn package(
     project: Option<&crate::project_fs::Project>,
 ) -> Result<(File, String, String, String)> {
     let fail = |_| invalid("Could not package the committed source snapshot.");
-    let mut input = tar::Archive::new(Cursor::new(raw));
-    let mut output = tar::Builder::new(Vec::new());
+    let mut input = tar::Archive::new(raw);
+    let output_file = match project {
+        Some(project) => tempfile::tempfile_in(project.temporary_root()),
+        None => tempfile::tempfile(),
+    }
+    .map_err(fail)?;
+    let mut output = tar::Builder::new(HashingWriter::new(output_file));
     let mut root = tar::Header::new_gnu();
     root.set_entry_type(tar::EntryType::Directory);
     root.set_size(0);
@@ -168,20 +181,48 @@ fn package(
             test_script.as_slice(),
         )
         .map_err(fail)?;
-    let archive = output.into_inner().map_err(fail)?;
-    if archive.len() as u64 > limit {
+    let (mut file, size, digest) = output.into_inner().map_err(fail)?.finish();
+    if size > limit {
         return Err(invalid(
             "Packaged source snapshot exceeds the configured size limit.",
         ));
     }
-    let mut file = match project {
-        Some(project) => tempfile::tempfile_in(project.temporary_root()),
-        None => tempfile::tempfile(),
-    }
-    .map_err(fail)?;
-    file.write_all(&archive).map_err(fail)?;
     file.rewind().map_err(fail)?;
-    Ok((file, sha256(&archive), sha256(&test_script), build_digest))
+    Ok((file, digest, sha256(&test_script), build_digest))
+}
+
+struct HashingWriter {
+    inner: File,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl HashingWriter {
+    fn new(inner: File) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> (File, u64, String) {
+        let digest = self.hasher.finalize();
+        (self.inner, self.bytes, hex(&digest))
+    }
+}
+
+impl Write for HashingWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.hasher.update(&buffer[..written]);
+        self.bytes = self.bytes.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 pub(super) fn verify_test_script(archive: &[u8], expected_digest: &str) -> Result<()> {

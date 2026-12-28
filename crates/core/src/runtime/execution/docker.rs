@@ -720,13 +720,13 @@ fn decode_base64(value: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    if !value.len().is_multiple_of(4) {
+    let (chunks, remainder) = value.as_bytes().as_chunks::<4>();
+    if !remainder.is_empty() {
         return None;
     }
-    let mut output = Vec::with_capacity(value.len() / 4 * 3);
-    let chunks = value.as_bytes().chunks_exact(4);
+    let mut output = Vec::with_capacity(chunks.len() * 3);
     let count = chunks.len();
-    for (index, chunk) in chunks.enumerate() {
+    for (index, chunk) in chunks.iter().enumerate() {
         let a = sextet(chunk[0])?;
         let b = sextet(chunk[1])?;
         output.push((a << 2) | (b >> 4));
@@ -908,10 +908,7 @@ fn valid_id(kind: &str, value: &str) -> bool {
     } else {
         value
     };
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    value.len() == 64 && crate::foundation::digest::valid_hex(value)
 }
 
 fn parse_id(kind: &str, output: &[u8]) -> Result<String> {

@@ -25,9 +25,10 @@ impl View {
     pub async fn create(source: &Source, config: &Config) -> Result<Self> {
         let git = Git::new(&source.workspace, config.git_timeout())?;
         let limit = u64::from(config.execution.snapshot_mib.min(16)) * 1024 * 1024;
-        let bytes = git.archive(&source.revision, limit).await?;
         let temporary =
             crate::project_fs::temporary_directory(config.project.as_ref()).map_err(io_error)?;
+        let raw = tempfile::tempfile_in(temporary.path()).map_err(io_error)?;
+        let raw = git.archive_to(&source.revision, limit, raw).await?;
         let root = temporary
             .path()
             .canonicalize()
@@ -35,10 +36,7 @@ impl View {
             .join("source");
         fs::create_dir(&root).map_err(io_error)?;
         let mut seen = BTreeSet::new();
-        for entry in tar::Archive::new(bytes.as_slice())
-            .entries()
-            .map_err(io_error)?
-        {
+        for entry in tar::Archive::new(raw).entries().map_err(io_error)? {
             let mut entry = entry.map_err(io_error)?;
             if !entry.header().entry_type().is_file() {
                 continue;
@@ -74,9 +72,7 @@ impl View {
 }
 
 pub(super) async fn includes(source: &Source, prerequisite: &str, config: &Config) -> Result<bool> {
-    if !matches!(prerequisite.len(), 40 | 64)
-        || !prerequisite.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if !crate::foundation::digest::valid_revision(prerequisite) {
         return Err(scope_error("Prerequisite revision is invalid."));
     }
     let git = Git::new(&source.workspace, config.git_timeout())?;

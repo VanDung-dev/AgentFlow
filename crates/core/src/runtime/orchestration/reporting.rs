@@ -172,13 +172,9 @@ pub async fn session_report(config: &Config, session: Uuid) -> Result<SessionRep
                 .map(|attempt| attempt.source_commit.as_str())
                 .or(task_report.task.source_commit.as_deref());
             if let (Some(base), Some(revision)) = (base, &task_report.task.result_commit) {
-                let valid = |id: &str| {
-                    matches!(id.len(), 40 | 64)
-                        && id
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                };
-                if valid(base) && valid(revision) {
+                if crate::foundation::digest::valid_revision(base)
+                    && crate::foundation::digest::valid_revision(revision)
+                {
                     task_report.changes_base_commit = Some(base.to_owned());
                     let git = crate::git::Git::new(&ownership.repository, config.git_timeout())?;
                     match git.changed_paths(base, revision).await {

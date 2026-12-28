@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, path::Path};
 
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
@@ -10,6 +11,17 @@ use crate::{
 };
 
 use super::{Candidate, CandidateState, Context, Member, Proposal, blocked, policy};
+
+#[derive(Debug, Serialize)]
+pub struct Application {
+    pub schema_version: u32,
+    pub candidate: Uuid,
+    pub session: Uuid,
+    pub branch: String,
+    pub previous_revision: String,
+    pub revision: String,
+    pub policy_sha256: String,
+}
 
 pub async fn prepare_integration(
     config: &Config,
@@ -45,6 +57,40 @@ pub async fn resume_integration(config: &Config, manifest: &Path, id: Uuid) -> R
 pub async fn proposal(config: &Config, manifest: &Path, id: Uuid) -> Result<Proposal> {
     let mut context = Context::open(config, manifest, false).await?;
     context.propose(id).await
+}
+
+pub async fn apply_integration(config: &Config, manifest: &Path, id: Uuid) -> Result<Application> {
+    let mut context = Context::open(config, manifest, false).await?;
+    let proposal = context.propose(id).await?;
+    let candidate = &proposal.candidate;
+    let origin = candidate
+        .provenance
+        .as_ref()
+        .ok_or_else(|| blocked("The integration candidate has no source provenance."))?;
+    let target = origin
+        .target
+        .as_ref()
+        .ok_or_else(|| blocked("The integration candidate has no recorded local target branch."))?;
+    let git = Git::new(&origin.source_checkout, config.git_timeout())?;
+    if git.root().await? != origin.source_checkout
+        || git.common_dir().await? != context.source.git_common_dir
+    {
+        return Err(blocked(
+            "The recorded target checkout is not attached to the session repository.",
+        ));
+    }
+    git.verify_target(target).await?;
+    git.fast_forward(&target.branch, &target.revision, &candidate.revision)
+        .await?;
+    Ok(Application {
+        schema_version: 1,
+        candidate: candidate.id,
+        session: context.source.session_id,
+        branch: target.branch.clone(),
+        previous_revision: target.revision.clone(),
+        revision: candidate.revision.clone(),
+        policy_sha256: proposal.policy_sha256,
+    })
 }
 
 impl Context<'_> {
