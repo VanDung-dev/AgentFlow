@@ -56,8 +56,7 @@ pub(crate) struct CoordinatorObserver<'a> {
     state: PathBuf,
     workspace: PathBuf,
     connected_at: Instant,
-    detailed_at: Option<Instant>,
-    workspace_bytes: Option<u64>,
+    scan: monitor::WorkspaceScan,
 }
 
 impl<'a> CoordinatorObserver<'a> {
@@ -70,8 +69,7 @@ impl<'a> CoordinatorObserver<'a> {
             state,
             workspace: workspace.to_owned(),
             connected_at: Instant::now(),
-            detailed_at: None,
-            workspace_bytes: None,
+            scan: monitor::WorkspaceScan::default(),
         })
     }
 
@@ -89,16 +87,15 @@ impl<'a> CoordinatorObserver<'a> {
             self.connected_at = Instant::now();
         }
         let mut registry = Registry::open(Some(&self.state), false)?;
-        let (detailed_at, workspace_bytes) = {
-            let mut monitor =
-                monitor::Monitor::new(self.config, &self.docker, &self.state, &self.workspace);
-            monitor.detailed_at = self.detailed_at;
-            monitor.workspace_bytes = self.workspace_bytes;
-            monitor.admission_sample(&mut registry).await?;
-            (monitor.detailed_at, monitor.workspace_bytes)
-        };
-        self.detailed_at = detailed_at;
-        self.workspace_bytes = workspace_bytes;
+        monitor::Monitor::new(
+            self.config,
+            &self.docker,
+            &self.state,
+            &self.workspace,
+            &mut self.scan,
+        )
+        .admission_sample(&mut registry)
+        .await?;
         Ok(())
     }
 }
@@ -186,7 +183,8 @@ pub(crate) async fn run_controlled(
         )
         .await?;
     }
-    let mut monitor = monitor::Monitor::new(config, &docker, &state, &source.workspace);
+    let mut scan = monitor::WorkspaceScan::default();
+    let mut monitor = monitor::Monitor::new(config, &docker, &state, &source.workspace, &mut scan);
     tokio::pin!(cancelled);
     let initial = tokio::select! {
         biased;

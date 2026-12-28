@@ -15,18 +15,30 @@ use crate::{
 
 use super::{CleanupMode, RunIdentity, cleanup_resources, docker::Docker, registry::Registry};
 
+/// The last detailed workspace scan. Its owner may outlive a monitor and reuse the result.
+#[derive(Default)]
+pub(super) struct WorkspaceScan {
+    taken_at: Option<Instant>,
+    allocated_bytes: Option<u64>,
+}
+
 pub(super) struct Monitor<'a> {
     config: &'a Config,
     docker: &'a Docker,
     state: PathBuf,
     workspace: PathBuf,
     temporary: PathBuf,
-    pub(super) workspace_bytes: Option<u64>,
-    pub(super) detailed_at: Option<Instant>,
+    scan: &'a mut WorkspaceScan,
 }
 
 impl<'a> Monitor<'a> {
-    pub fn new(config: &'a Config, docker: &'a Docker, state: &Path, workspace: &Path) -> Self {
+    pub fn new(
+        config: &'a Config,
+        docker: &'a Docker,
+        state: &Path,
+        workspace: &Path,
+        scan: &'a mut WorkspaceScan,
+    ) -> Self {
         Self {
             config,
             docker,
@@ -36,8 +48,7 @@ impl<'a> Monitor<'a> {
                 .project
                 .as_ref()
                 .map_or_else(std::env::temp_dir, crate::project::Project::temporary_root),
-            workspace_bytes: None,
-            detailed_at: None,
+            scan,
         }
     }
 
@@ -45,7 +56,8 @@ impl<'a> Monitor<'a> {
         let report_interval = Duration::from_secs(self.config.resources.report_interval_seconds);
         // The summary is refreshed less often than cheap filesystem headroom.
         let detailed = self
-            .detailed_at
+            .scan
+            .taken_at
             .is_none_or(|at| at.elapsed() >= report_interval);
         let paths = [
             self.workspace.clone(),
@@ -171,7 +183,7 @@ impl<'a> Monitor<'a> {
             workspace_allocated_bytes: if detailed {
                 allocated
             } else {
-                self.workspace_bytes
+                self.scan.allocated_bytes
             },
             docker_storage_bytes,
             docker_storage_measured_at_ms: if refresh_storage {
@@ -184,8 +196,10 @@ impl<'a> Monitor<'a> {
             docker_storage_rows: docker_rows,
         };
         if detailed {
-            self.detailed_at = Some(Instant::now());
-            self.workspace_bytes = allocated;
+            *self.scan = WorkspaceScan {
+                taken_at: Some(Instant::now()),
+                allocated_bytes: allocated,
+            };
         }
         Ok(sample)
     }

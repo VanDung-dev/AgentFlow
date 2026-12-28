@@ -496,7 +496,7 @@ fn live_run_lease_excludes_cleanup_and_migrates_legacy_registry() {
     let id = Uuid::new_v4();
     let lease = first.lease(id).unwrap();
     assert_eq!(second.lease(id).unwrap_err().code, ErrorCode::Busy);
-    drop(lease);
+    lease.unlock().unwrap();
     assert!(second.lease(id).is_ok());
     assert_eq!(second.status().unwrap().reserved.workloads, 0);
 }
