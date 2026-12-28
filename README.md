@@ -57,7 +57,7 @@ git clone https://github.com/VanDung-dev/AgentFlow agentflow-src
 cargo install --locked --path agentflow-src/crates/cli
 ```
 
-Cargo installs to `~/.cargo/bin`, which must be on your `PATH`. Release v0.1.0 lacks commands that the current skill uses, so install from `main` until a newer release is available.
+Cargo installs to `~/.cargo/bin`, which must be on your `PATH`. Release v0.2.0 lacks commands that the current skill uses, so install from `main` until a newer release is available.
 
 **2. Install the skill.** Copy the whole `skills/agentflow` directory to the place your agent reads:
 
