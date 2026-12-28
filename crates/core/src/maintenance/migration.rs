@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     config::Config,
     error::{Error, ErrorCode, Result},
-    foundation::digest::sha256,
+    foundation::digest::{hex, sha256},
     git::Git,
     project::{self, Project},
     project_fs::exclusive_lock,
@@ -444,7 +444,7 @@ fn file_hash(path: &Path) -> Result<String> {
         }
         digest.update(&bytes[..count]);
     }
-    Ok(hex_digest(digest))
+    Ok(hex(&digest.finalize()))
 }
 
 fn tree_hash(path: &Path) -> Result<String> {
@@ -486,16 +486,7 @@ fn tree_hash(path: &Path) -> Result<String> {
     }
     let mut digest = Sha256::new();
     visit(path, path, &mut digest)?;
-    Ok(hex_digest(digest))
-}
-
-fn hex_digest(digest: Sha256) -> String {
-    use std::fmt::Write as _;
-    let mut value = String::with_capacity(64);
-    for byte in digest.finalize() {
-        write!(value, "{byte:02x}").expect("writing to a string is infallible");
-    }
-    value
+    Ok(hex(&digest.finalize()))
 }
 
 fn destination_manifest(project: &Project, id: Uuid) -> PathBuf {
