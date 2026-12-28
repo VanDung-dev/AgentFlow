@@ -103,6 +103,11 @@ enum IntegrationAction {
         #[arg(long)]
         candidate: Uuid,
     },
+    /// Verify the current proposal and fast-forward a clean target checkout.
+    Apply {
+        #[arg(long)]
+        candidate: Uuid,
+    },
 }
 
 pub async fn execute(config: &Config, options: &QualityOptions, wants_json: bool) -> Result<u8> {
@@ -248,6 +253,29 @@ pub async fn integrate(
                             .and_then(|origin| origin.target.as_ref()),
                     )
                 })
+                .and_then(|()| {
+                    writeln!(
+                        out,
+                        "  Apply with: agentflow integrate --manifest {} apply --candidate {}",
+                        manifest.display(),
+                        proposal.candidate.id
+                    )
+                })
+            }
+            .map_err(output_error)?;
+            return Ok(0);
+        }
+        IntegrationAction::Apply { candidate } => {
+            let applied = quality::apply_integration(config, manifest, *candidate).await?;
+            let mut out = io::stdout().lock();
+            if wants_json {
+                write_json(&mut out, &applied)
+            } else {
+                writeln!(
+                    out,
+                    "Applied candidate {} to branch {} at {} (previous {})",
+                    applied.candidate, applied.branch, applied.revision, applied.previous_revision
+                )
             }
             .map_err(output_error)?;
             return Ok(0);

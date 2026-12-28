@@ -1,12 +1,13 @@
 mod cli_goal;
 mod cli_quality;
+mod guard;
 mod human;
 
 use std::{
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use agentflow_core::{
@@ -28,7 +29,7 @@ struct Cli {
     /// Emit versioned JSON. Errors are written to stderr.
     #[arg(long, global = true)]
     json: bool,
-    /// Load an explicit TOML policy file.
+    /// Load an explicit TOML policy file. Defaults to ./.agentflow.toml when present.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Inspect or use the Git checkout at this directory.
@@ -60,16 +61,21 @@ enum Action {
         manifest: PathBuf,
         #[arg(long)]
         worker: String,
-        /// Full immutable ID of a preloaded Linux image with /bin/sh.
+        /// Full immutable ID of a preloaded Linux image with /bin/sh. Defaults to validation.base_image.
         #[arg(long)]
-        base_image: String,
+        base_image: Option<String>,
+        /// Defaults to validation.build_script.
         #[arg(long)]
-        build_script: String,
+        build_script: Option<String>,
+        /// Defaults to validation.test_script.
         #[arg(long)]
-        test_script: String,
+        test_script: Option<String>,
         /// Priority used to choose which workload to stop under pressure.
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
         priority: u8,
+        /// Keep retrying for this long while resource pressure defers the run.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=3600))]
+        wait_seconds: u64,
     },
     /// Read the last resource report and active reservations from the local registry.
     Status,
@@ -77,6 +83,11 @@ enum Action {
     Evidence {
         #[command(subcommand)]
         action: EvidenceAction,
+    },
+    /// Require validated worker commits before Git moves an ordinary branch.
+    Guard {
+        #[command(subcommand)]
+        action: GuardAction,
     },
     /// Run quality gates and record independent review or final approval.
     Quality(cli_quality::QualityOptions),
@@ -197,7 +208,19 @@ enum WaitCondition {
 }
 
 #[derive(Subcommand)]
+enum GuardAction {
+    /// Install or refresh the repository's reference-transaction hook.
+    Install,
+}
+
+#[derive(Subcommand)]
 enum EvidenceAction {
+    /// Find a passing run with intact evidence for one exact commit. Fails if there is none.
+    Verify {
+        /// Full commit ID.
+        #[arg(long)]
+        revision: String,
+    },
     Show {
         #[arg(long)]
         run: uuid::Uuid,
@@ -296,7 +319,15 @@ async fn main() -> ExitCode {
 }
 
 async fn execute(cli: Cli) -> Result<u8> {
-    let mut config = Config::load(cli.config.as_deref())?;
+    let invocation = std::env::current_dir()
+        .and_then(|path| path.canonicalize())
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidPath,
+                "The invocation directory is inaccessible.",
+            )
+        })?;
+    let mut config = Config::load_local(cli.config.as_deref(), &invocation)?;
     if matches!(
         cli.command,
         Action::Orchestrate {
@@ -313,17 +344,9 @@ async fn execute(cli: Cli) -> Result<u8> {
     {
         return Err(Error::new(
             ErrorCode::InvalidConfig,
-            "An explicit trusted [quality] policy is required.",
+            "An explicit trusted [quality] policy is required. Pass --config or place .agentflow.toml in the invocation directory.",
         ));
     }
-    let invocation = std::env::current_dir()
-        .and_then(|path| path.canonicalize())
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::InvalidPath,
-                "The invocation directory is inaccessible.",
-            )
-        })?;
     if let Action::Migrate {
         from_state,
         from_worktrees,
@@ -462,6 +485,25 @@ async fn execute(cli: Cli) -> Result<u8> {
             .map_err(output_error)?;
             return Ok(result.exit_code());
         }
+        Action::Guard {
+            action: GuardAction::Install,
+        } => {
+            let project = config.project.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidConfig,
+                    "The merge guard requires project-local state.",
+                )
+            })?;
+            let hook = guard::install(project)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                write_json(&mut out, &serde_json::json!({"hook":hook}))
+            } else {
+                writeln!(out, "Installed {}", hook.display())
+            }
+            .map_err(output_error)?;
+            return Ok(0);
+        }
         Action::Quality(options) => return cli_quality::execute(&config, options, cli.json).await,
         Action::Integrate(options) => {
             return cli_quality::integrate(&config, options, cli.json).await;
@@ -558,6 +600,17 @@ async fn execute(cli: Cli) -> Result<u8> {
         Action::Evidence { action } => {
             let mut out = io::stdout().lock();
             match action {
+                EvidenceAction::Verify { revision } => {
+                    let run = evidence::verified_run(&config, revision)?;
+                    if cli.json {
+                        write_json(
+                            &mut out,
+                            &serde_json::json!({"revision":revision,"run_id":run}),
+                        )
+                    } else {
+                        writeln!(out, "Commit {revision} passed in run {run}.")
+                    }
+                }
                 EvidenceAction::Show { run } => {
                     let report = evidence::show(&config, *run)?;
                     if cli.json {
@@ -643,15 +696,18 @@ async fn execute(cli: Cli) -> Result<u8> {
             build_script,
             test_script,
             priority,
+            wait_seconds,
         } => {
-            let result = execution::run(
+            let defaults = &config.validation;
+            let result = run_when_admitted(
                 &config,
+                Duration::from_secs(*wait_seconds),
                 execution::RunRequest {
                     manifest,
                     worker,
-                    base_image,
-                    build_script,
-                    test_script,
+                    base_image: setting(base_image, &defaults.base_image, "base_image")?,
+                    build_script: setting(build_script, &defaults.build_script, "build_script")?,
+                    test_script: setting(test_script, &defaults.test_script, "test_script")?,
                     priority: *priority,
                     expected_revision: None,
                     task: None,
@@ -783,6 +839,44 @@ async fn watch_session(config: &Config, id: uuid::Uuid, after: u64, follow: bool
             }
         }
     }
+}
+
+/// Only a deferral is retried: it means nothing was started.
+async fn run_when_admitted(
+    config: &Config,
+    wait: Duration,
+    request: execution::RunRequest<'_>,
+) -> Result<execution::RunReport> {
+    let started = Instant::now();
+    loop {
+        match execution::run(config, request).await {
+            Err(error) if error.code == ErrorCode::ResourceDeferred && started.elapsed() < wait => {
+            }
+            result => return result,
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                return Err(Error::new(ErrorCode::Cancelled, "Stopped waiting for resources."));
+            }
+            () = tokio::time::sleep(Duration::from_secs(config.resources.monitor_interval_seconds)) => {}
+        }
+    }
+}
+
+fn setting<'a>(
+    argument: &'a Option<String>,
+    default: &'a Option<String>,
+    name: &str,
+) -> Result<&'a str> {
+    argument.as_deref().or(default.as_deref()).ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidArguments,
+            format!(
+                "Pass --{} or set validation.{name} in .agentflow.toml.",
+                name.replace('_', "-")
+            ),
+        )
+    })
 }
 
 fn output_error(_: io::Error) -> Error {
